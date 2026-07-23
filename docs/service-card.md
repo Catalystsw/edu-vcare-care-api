@@ -1,0 +1,62 @@
+---
+title: Care Service — Service Card
+owner: care-team
+service: care-service
+status: stable
+last_verified: 2026-07-23
+tags: [service-card, catalog]
+related: [index, runbook, system-design]
+sync_to_hub: catalog/care-service.card.md
+---
+
+# Service Card — care-service
+
+> This is the **cross-cutting summary** that the hub's CI syncs into
+> `../vcare-hub/catalog/care-service.card.md`. Keep it short and current; it is what other teams
+> (and agents) read to understand this service without cloning it.
+
+| Field | Value |
+|---|---|
+| **Name** | care-service |
+| **Repo** | `vcare-care-api` |
+| **Owner** | care-team |
+| **Status** | active |
+| **Tier** | 1 (sync, critical path — search/booking hot paths) |
+| **Runtime** | Node.js + TypeScript, Express v5 |
+| **Datastore** | PostgreSQL (own schema, `btree_gist` overlap exclusion) + Redis (idempotency, cached availability, profile hydration) |
+
+## Responsibilities
+Owns the **medical marketplace**: doctor profiles + credentials, specialties, schedules,
+consultations and video sessions, medical records, and help content. Computes availability per
+request (**slots are never stored**) and guarantees a doctor can never be double-booked. Holds only
+`user_id` **references** to Identity — never a password, never a token, never an Identity DB read.
+
+## Data owned
+Profiles & credentials: `doctor_profiles`, `verification_documents`, `patient_profiles`.
+Catalog & schedule: `specialties`, `doctor_specialties`, `working_hours`, `schedule_exceptions`,
+`consultation_types`. Consultations & clinical: `consultations`, `medical_records`,
+`record_attachments`. Content & audit: `help_articles`, `audit_logs`. See
+[architecture/data-model.md](./architecture/data-model.md).
+
+## Depends on
+| Kind | Source | For | Failure policy |
+|---|---|---|---|
+| API (read) | Identity `GET /internal/users?ids=` | batch profile hydration for search/lists | **degrade, never fail** — placeholder name; booking must never break |
+| API (write) | Identity `PATCH /internal/users/:id/status` → active/rejected | verification unlock (Case 1) | synchronous, required |
+| API (write) | Identity `PATCH /internal/users/:id/status` → suspended | suspension revokes sessions (Case 3) | **must NOT degrade** — retry until success + alert |
+
+All Identity calls use a short-lived scoped **service token**, 2s timeout + retry/backoff, and
+propagate `correlationId`. JWTs are validated locally against Identity's shared **public key**.
+
+## Emits
+| Event | When |
+|---|---|
+| _(none — MVP)_ | Async notifications and events are a future iteration; see [architecture/future.md](./architecture/future.md). |
+
+## Contracts
+- HTTP: [`contracts/openapi.yaml`](../contracts/openapi.yaml) (public + `/internal/*`)
+
+## Key links
+- Docs index: [docs/INDEX.md](./INDEX.md)
+- System design: [docs/system-design.md](./system-design.md)
+- Runbook: [docs/runbook.md](./runbook.md)

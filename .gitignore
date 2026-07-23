@@ -1,0 +1,15 @@
+# deps / build
+node_modules/
+dist/
+coverage/
+
+# env & secrets
+.env
+.env.*
+!.env.example
+
+# editor / os
+.idea/
+.vscode/
+.DS_Store
+*.log

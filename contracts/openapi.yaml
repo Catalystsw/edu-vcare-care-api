@@ -1,0 +1,1777 @@
+openapi: 3.1.0
+info:
+  title: Care Service API
+  version: 1.0.0
+  description: >
+    HTTP contract for the vcare **Care Service** — the medical marketplace (doctor profiles &
+    credentials, specialties, schedules, consultations & video sessions, medical records, help
+    content). SOURCE OF TRUTH: prose docs (docs/architecture/api.md, spec.md) derive from this file;
+    on conflict, this contract wins.
+
+
+    Conventions: all public routes are mounted under `/api`; `/internal/*` is network-isolated.
+    Success responses are `{ success:true, data, meta? }`; errors are
+    `{ success:false, error:{ code, message, correlationId } }`. Lists are cursor-paginated. Money is
+    an integer in minor units. Timestamps are RFC 3339 UTC. Cross-owner access to a sensitive
+    resource returns 404 (not 403).
+  contact:
+    name: care-team
+servers:
+  - url: /api
+    description: Public / user-facing API (cookie-auth user JWT)
+  - url: /
+    description: Internal API namespace (service-token bearer; network-isolated)
+
+tags:
+  - name: specialties
+    description: Specialty catalog
+  - name: doctors
+    description: Doctor onboarding, self-service, and public discovery
+  - name: schedule
+    description: Working hours, exceptions, and consultation types
+  - name: admin
+    description: Verification, suspension, and admin tooling (never clinical notes)
+  - name: patients
+    description: Patient profiles and record access
+  - name: consultations
+    description: Booking and consultation lifecycle
+  - name: records
+    description: Medical records and attachments (clinical — audited)
+  - name: help
+    description: Help articles
+  - name: audit
+    description: Audit trail
+  - name: internal
+    description: Service-to-service endpoints (service token only)
+
+security:
+  - cookieAuth: []
+
+paths:
+  # ─────────────────────────────── specialties ───────────────────────────────
+  /specialties:
+    get:
+      tags: [specialties]
+      summary: List the specialty catalog
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/cursor'
+        - $ref: '#/components/parameters/limit'
+        - $ref: '#/components/parameters/sortBy'
+        - $ref: '#/components/parameters/sortOrder'
+      responses:
+        '200':
+          description: Specialties page
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SpecialtyListResponse'
+    post:
+      tags: [specialties]
+      summary: Create a specialty (admin)
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SpecialtyCreate'
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SpecialtyResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /specialties/{id}:
+    patch:
+      tags: [specialties]
+      summary: Update a specialty (admin)
+      parameters:
+        - $ref: '#/components/parameters/pathId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SpecialtyUpdate'
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SpecialtyResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # ─────────────────────── doctor onboarding & self-service ───────────────────
+  /doctors/apply:
+    post:
+      tags: [doctors]
+      summary: Apply to become a doctor (creates a pending profile)
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DoctorApply'
+      responses:
+        '201':
+          description: Application started
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DoctorResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /doctors/me:
+    get:
+      tags: [doctors]
+      summary: Get the caller's own doctor profile
+      responses:
+        '200':
+          description: Own doctor profile
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DoctorResponse'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [doctors]
+      summary: Update own doctor profile
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DoctorUpdate'
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DoctorResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /doctors/me/documents:
+    post:
+      tags: [doctors]
+      summary: Upload a verification document
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VerificationDocumentCreate'
+      responses:
+        '201':
+          description: Document recorded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VerificationDocumentResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /doctors/me/application:
+    get:
+      tags: [doctors]
+      summary: Get own application and verification status
+      responses:
+        '200':
+          description: Application detail
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DoctorApplicationResponse'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /doctors/me/working-hours:
+    get:
+      tags: [schedule]
+      summary: Get own weekly working hours
+      responses:
+        '200':
+          description: Working hours
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkingHoursListResponse'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    put:
+      tags: [schedule]
+      summary: Full replace of own weekly working hours
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WorkingHoursReplace'
+      responses:
+        '200':
+          description: Replaced
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkingHoursListResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /doctors/me/exceptions:
+    get:
+      tags: [schedule]
+      summary: List own schedule exceptions
+      parameters:
+        - $ref: '#/components/parameters/cursor'
+        - $ref: '#/components/parameters/limit'
+      responses:
+        '200':
+          description: Exceptions page
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ScheduleExceptionListResponse'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [schedule]
+      summary: Add a day-off or custom-hours exception
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ScheduleExceptionCreate'
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ScheduleExceptionResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /doctors/me/exceptions/{id}:
+    delete:
+      tags: [schedule]
+      summary: Remove a schedule exception
+      parameters:
+        - $ref: '#/components/parameters/pathId'
+      responses:
+        '204':
+          description: Deleted
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /doctors/me/consultation-types:
+    get:
+      tags: [schedule]
+      summary: List own consultation types
+      responses:
+        '200':
+          description: Consultation types
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConsultationTypeListResponse'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [schedule]
+      summary: Add a consultation type (duration & price live here, not globally)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConsultationTypeCreate'
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConsultationTypeResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /doctors/me/consultation-types/{id}:
+    patch:
+      tags: [schedule]
+      summary: Update a consultation type
+      parameters:
+        - $ref: '#/components/parameters/pathId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConsultationTypeUpdate'
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConsultationTypeResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # ─────────────────────────────── discovery ─────────────────────────────────
+  /doctors:
+    get:
+      tags: [doctors]
+      summary: Search doctors (eligibility-filtered, rate-limited)
+      description: >
+        Returns only verified + active + accepting doctors. Filterable by specialty, language, and
+        price; sortable; cursor-paginated. Names are hydrated from Identity and degrade to a
+        placeholder if Identity is unavailable (booking is unaffected).
+      security: []
+      parameters:
+        - name: specialty
+          in: query
+          description: Specialty slug
+          schema: { type: string }
+        - name: language
+          in: query
+          description: ISO language code
+          schema: { type: string }
+        - name: minFee
+          in: query
+          description: Minimum consultation fee (minor units)
+          schema: { type: integer, minimum: 0 }
+        - name: maxFee
+          in: query
+          description: Maximum consultation fee (minor units)
+          schema: { type: integer, minimum: 0 }
+        - name: availableFrom
+          in: query
+          description: Only doctors with computed availability on/after this date
+          schema: { type: string, format: date }
+        - $ref: '#/components/parameters/cursor'
+        - $ref: '#/components/parameters/limit'
+        - $ref: '#/components/parameters/sortBy'
+        - $ref: '#/components/parameters/sortOrder'
+      responses:
+        '200':
+          description: Search results page
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DoctorSearchListResponse'
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+  /doctors/{id}:
+    get:
+      tags: [doctors]
+      summary: Public doctor detail
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/pathPublicId'
+      responses:
+        '200':
+          description: Doctor detail
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DoctorPublicResponse'
+        '404': { $ref: '#/components/responses/NotFound' }
+  /doctors/{id}/slots:
+    get:
+      tags: [doctors]
+      summary: Computed availability slots (never stored)
+      description: >
+        Availability is computed per request as WorkingHours − ScheduleExceptions − booked
+        Consultations, sliced by the consultation type's duration, in the doctor's timezone and
+        rendered in the patient's. No past times; horizon 60 days.
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/pathPublicId'
+        - name: from
+          in: query
+          required: true
+          schema: { type: string, format: date }
+        - name: to
+          in: query
+          required: true
+          schema: { type: string, format: date }
+        - name: typeId
+          in: query
+          required: true
+          description: Consultation type public id — its duration is the slot size
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Computed slots
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SlotListResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # ─────────────────────────────── admin ─────────────────────────────────────
+  /admin/applications:
+    get:
+      tags: [admin]
+      summary: List doctor applications (admin)
+      parameters:
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [pending, under_review, verified, rejected, suspended]
+        - $ref: '#/components/parameters/cursor'
+        - $ref: '#/components/parameters/limit'
+      responses:
+        '200':
+          description: Applications page
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DoctorApplicationListResponse'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /admin/applications/{id}:
+    get:
+      tags: [admin]
+      summary: Application detail incl. documents (signed URLs) (admin)
+      parameters:
+        - $ref: '#/components/parameters/pathId'
+      responses:
+        '200':
+          description: Application detail
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DoctorApplicationResponse'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /admin/applications/{id}/approve:
+    patch:
+      tags: [admin]
+      summary: Approve an application → Identity status=active (Case 1)
+      description: Care records the decision, then calls Identity to activate the account (synchronous, required).
+      parameters:
+        - $ref: '#/components/parameters/pathId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AdminReviewDecision'
+      responses:
+        '200':
+          description: Approved
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DoctorApplicationResponse'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '502': { $ref: '#/components/responses/UpstreamError' }
+  /admin/applications/{id}/reject:
+    patch:
+      tags: [admin]
+      summary: Reject an application → Identity status=rejected (Case 1)
+      parameters:
+        - $ref: '#/components/parameters/pathId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AdminReviewDecision'
+      responses:
+        '200':
+          description: Rejected
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DoctorApplicationResponse'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '502': { $ref: '#/components/responses/UpstreamError' }
+  /admin/doctors/{id}/suspend:
+    patch:
+      tags: [admin]
+      summary: Suspend a doctor → Identity status=suspended (Case 3, must-not-degrade)
+      description: >
+        Removes the doctor from search immediately, calls Identity to revoke sessions (retried until
+        success + alert on failure), and flags the doctor's future consultations for admin follow-up.
+      parameters:
+        - $ref: '#/components/parameters/pathId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SuspendRequest'
+      responses:
+        '200':
+          description: Suspended
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DoctorResponse'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # ─────────────────────────────── patients ──────────────────────────────────
+  /patients/me:
+    get:
+      tags: [patients]
+      summary: Get own patient profile
+      responses:
+        '200':
+          description: Own patient profile
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PatientResponse'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [patients]
+      summary: Update own patient profile
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PatientUpdate'
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PatientResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /patients/{id}:
+    get:
+      tags: [patients]
+      summary: Get a patient profile (self, or a doctor who has consulted them)
+      parameters:
+        - $ref: '#/components/parameters/pathId'
+      responses:
+        '200':
+          description: Patient profile
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PatientResponse'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /patients/{id}/records:
+    get:
+      tags: [patients, records]
+      summary: List a patient's medical records (self read-only, or the assigned doctor; audited)
+      parameters:
+        - $ref: '#/components/parameters/pathId'
+        - $ref: '#/components/parameters/cursor'
+        - $ref: '#/components/parameters/limit'
+      responses:
+        '200':
+          description: Records page (clinical fields only for the owner/assigned doctor)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MedicalRecordListResponse'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # ─────────────────────────────── consultations ─────────────────────────────
+  /consultations:
+    post:
+      tags: [consultations]
+      summary: Book a consultation (transactional + strict-idempotent)
+      description: >
+        Requires a verified-email patient and an eligible doctor. Duration comes from the
+        consultation type; no past bookings; 60-day horizon. Concurrent attempts on the same window
+        cannot both succeed — an overlap raises 409 (DB exclusion constraint).
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKeyRequired'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConsultationCreate'
+      responses:
+        '201':
+          description: Booked
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConsultationResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: Doctor not eligible, or patient email not verified
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '409':
+          description: Slot unavailable (overlap) — SlotUnavailable
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '422':
+          description: Booking violates a scheduling rule (past, outside horizon/hours)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+    get:
+      tags: [consultations]
+      summary: List own consultations (patient or doctor view)
+      parameters:
+        - name: status
+          in: query
+          schema:
+            $ref: '#/components/schemas/ConsultationStatus'
+        - name: role
+          in: query
+          description: Whether to list as patient or as doctor
+          schema: { type: string, enum: [patient, doctor] }
+        - $ref: '#/components/parameters/cursor'
+        - $ref: '#/components/parameters/limit'
+        - $ref: '#/components/parameters/sortBy'
+        - $ref: '#/components/parameters/sortOrder'
+      responses:
+        '200':
+          description: Consultations page
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConsultationListResponse'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /consultations/waiting-room:
+    get:
+      tags: [consultations]
+      summary: Doctor's currently waiting patients
+      responses:
+        '200':
+          description: Waiting consultations
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConsultationListResponse'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /consultations/calendar:
+    get:
+      tags: [consultations]
+      summary: Doctor's calendar over a date range
+      parameters:
+        - name: from
+          in: query
+          required: true
+          schema: { type: string, format: date }
+        - name: to
+          in: query
+          required: true
+          schema: { type: string, format: date }
+      responses:
+        '200':
+          description: Calendar entries
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConsultationListResponse'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /consultations/{id}:
+    get:
+      tags: [consultations]
+      summary: Consultation detail (participant only)
+      parameters:
+        - $ref: '#/components/parameters/pathPublicId'
+      responses:
+        '200':
+          description: Consultation detail
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConsultationResponse'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /consultations/{id}/reschedule:
+    patch:
+      tags: [consultations]
+      summary: Reschedule (outside policy window for patients; strict-idempotent)
+      parameters:
+        - $ref: '#/components/parameters/pathPublicId'
+        - $ref: '#/components/parameters/IdempotencyKeyRequired'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RescheduleRequest'
+      responses:
+        '200':
+          description: Rescheduled
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConsultationResponse'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: New window unavailable (overlap)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '422':
+          description: Inside the policy window, or violates a scheduling rule
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+  /consultations/{id}/cancel:
+    patch:
+      tags: [consultations]
+      summary: Cancel (outside policy window for patients; admins unrestricted; strict-idempotent)
+      parameters:
+        - $ref: '#/components/parameters/pathPublicId'
+        - $ref: '#/components/parameters/IdempotencyKeyRequired'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CancelRequest'
+      responses:
+        '200':
+          description: Cancelled
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConsultationResponse'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422':
+          description: Inside the policy window (patient) or state not cancellable
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+  /consultations/{id}/join:
+    patch:
+      tags: [consultations]
+      summary: Join the consultation (opens the room only within the session window)
+      parameters:
+        - $ref: '#/components/parameters/pathPublicId'
+      responses:
+        '200':
+          description: Joined (booked → waiting)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConsultationResponse'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422':
+          description: Outside the session window
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+  /consultations/{id}/start:
+    patch:
+      tags: [consultations]
+      summary: Start the consultation (assigned doctor; waiting → in_progress)
+      parameters:
+        - $ref: '#/components/parameters/pathPublicId'
+      responses:
+        '200':
+          description: Started
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConsultationResponse'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422':
+          description: Not in a startable state / outside window
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+  /consultations/{id}/complete:
+    patch:
+      tags: [consultations]
+      summary: Complete the consultation (assigned doctor; in_progress → completed)
+      parameters:
+        - $ref: '#/components/parameters/pathPublicId'
+      responses:
+        '200':
+          description: Completed (unlocks record creation)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConsultationResponse'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422':
+          description: Not in progress
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+  /consultations/{id}/no-show:
+    patch:
+      tags: [consultations]
+      summary: Mark no-show (only after start + grace)
+      parameters:
+        - $ref: '#/components/parameters/pathPublicId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NoShowRequest'
+      responses:
+        '200':
+          description: Marked no_show (terminal)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConsultationResponse'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422':
+          description: Before start + grace, or state not eligible
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
+  # ─────────────────────────────── records ───────────────────────────────────
+  /consultations/{id}/record:
+    post:
+      tags: [records]
+      summary: Create the medical record (consultation must be completed; assigned doctor; audited)
+      parameters:
+        - $ref: '#/components/parameters/pathPublicId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MedicalRecordCreate'
+      responses:
+        '201':
+          description: Record created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MedicalRecordResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: Consultation not completed, or a record already exists
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+  /records/{id}:
+    get:
+      tags: [records]
+      summary: Read a medical record (assigned doctor or the record's patient; audited)
+      parameters:
+        - $ref: '#/components/parameters/pathPublicId'
+      responses:
+        '200':
+          description: Record (clinical fields visible to owner/assigned doctor only)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MedicalRecordResponse'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [records]
+      summary: Edit (<24h) or amend (>=24h, append-only) a record (assigned doctor; audited)
+      parameters:
+        - $ref: '#/components/parameters/pathPublicId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MedicalRecordUpdate'
+      responses:
+        '200':
+          description: Updated or amended
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MedicalRecordResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /records/{id}/attachments:
+    post:
+      tags: [records]
+      summary: Add an attachment (assigned doctor; audited)
+      parameters:
+        - $ref: '#/components/parameters/pathPublicId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RecordAttachmentCreate'
+      responses:
+        '201':
+          description: Attachment added
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RecordAttachmentResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /records/{id}/attachments/{aid}:
+    delete:
+      tags: [records]
+      summary: Remove an attachment (assigned doctor; audited)
+      parameters:
+        - $ref: '#/components/parameters/pathPublicId'
+        - name: aid
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '204':
+          description: Removed
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # ─────────────────────────────── help ──────────────────────────────────────
+  /help-articles:
+    get:
+      tags: [help]
+      summary: List published help articles
+      security: []
+      parameters:
+        - name: audience
+          in: query
+          schema: { type: string, enum: [patient, doctor] }
+        - name: category
+          in: query
+          schema: { type: string }
+        - $ref: '#/components/parameters/cursor'
+        - $ref: '#/components/parameters/limit'
+      responses:
+        '200':
+          description: Articles page
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HelpArticleListResponse'
+    post:
+      tags: [help]
+      summary: Create a help article (admin)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/HelpArticleCreate'
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HelpArticleResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /help-articles/{id}:
+    get:
+      tags: [help]
+      summary: Help article detail
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/pathPublicId'
+      responses:
+        '200':
+          description: Article
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HelpArticleResponse'
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [help]
+      summary: Update a help article (admin)
+      parameters:
+        - $ref: '#/components/parameters/pathPublicId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/HelpArticleUpdate'
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HelpArticleResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [help]
+      summary: Delete a help article (admin)
+      parameters:
+        - $ref: '#/components/parameters/pathPublicId'
+      responses:
+        '204':
+          description: Deleted
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # ─────────────────────────────── audit ─────────────────────────────────────
+  /audit-logs:
+    get:
+      tags: [audit]
+      summary: Query the audit trail (admin; no clinical content stored)
+      parameters:
+        - name: entityType
+          in: query
+          schema: { type: string }
+        - name: entityId
+          in: query
+          schema: { type: integer, format: int64 }
+        - name: actorUserId
+          in: query
+          schema: { type: integer, format: int64 }
+        - name: action
+          in: query
+          schema: { type: string }
+        - $ref: '#/components/parameters/cursor'
+        - $ref: '#/components/parameters/limit'
+      responses:
+        '200':
+          description: Audit log page
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditLogListResponse'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  # ─────────────────────────────── internal ──────────────────────────────────
+  /internal/doctors/{userId}/summary:
+    get:
+      tags: [internal]
+      summary: Doctor summary for Identity/admin tooling (service token only)
+      description: >
+        Network-isolated. Accepts ONLY a scoped bearer service token; user tokens are rejected.
+        Returns non-clinical summary data keyed by the Identity user_id.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: userId
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+      responses:
+        '200':
+          description: Doctor summary
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InternalDoctorSummaryResponse'
+        '401':
+          description: Missing/invalid service token, or a user token was presented
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+components:
+  securitySchemes:
+    cookieAuth:
+      type: apiKey
+      in: cookie
+      name: access_token
+      description: User JWT (httpOnly cookie), validated locally against Identity's shared public key.
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: >
+        Scoped service token (client-credentials from Identity) for /internal/* only. User tokens are
+        rejected; the endpoint is network-isolated.
+
+  parameters:
+    cursor:
+      name: cursor
+      in: query
+      description: Opaque cursor from a previous page's meta.nextCursor
+      schema: { type: string }
+    limit:
+      name: limit
+      in: query
+      description: Items per page (default 20, max 100)
+      schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+    sortBy:
+      name: sortBy
+      in: query
+      description: Field to sort by (default created_at)
+      schema: { type: string, default: created_at }
+    sortOrder:
+      name: sortOrder
+      in: query
+      schema: { type: string, enum: [asc, desc], default: desc }
+    pathId:
+      name: id
+      in: path
+      required: true
+      description: Numeric or public id of the resource
+      schema: { type: string }
+    pathPublicId:
+      name: id
+      in: path
+      required: true
+      description: Public UUID of the resource
+      schema: { type: string, format: uuid }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: Client-generated unique key for safe retries
+      schema: { type: string }
+    IdempotencyKeyRequired:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Required (strict) idempotency key for booking/reschedule/cancel
+      schema: { type: string }
+
+  responses:
+    BadRequest:
+      description: Validation error
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+    Unauthorized:
+      description: Missing or invalid credentials
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+    Forbidden:
+      description: Authenticated but not permitted
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+    NotFound:
+      description: Not found (also returned for cross-owner access to a sensitive resource)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+    Conflict:
+      description: Conflict (duplicate or state conflict)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+    TooManyRequests:
+      description: Rate limit exceeded
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+    UpstreamError:
+      description: A required upstream (Identity) call failed
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+
+  schemas:
+    # ── envelopes ──
+    Error:
+      type: object
+      required: [code, message, correlationId]
+      properties:
+        code: { type: string, example: SlotUnavailable }
+        message: { type: string }
+        correlationId: { type: string }
+    ErrorResponse:
+      type: object
+      required: [success, error]
+      properties:
+        success: { type: boolean, enum: [false] }
+        error: { $ref: '#/components/schemas/Error' }
+    PageMeta:
+      type: object
+      required: [hasMore, count]
+      properties:
+        nextCursor: { type: [string, 'null'] }
+        hasMore: { type: boolean }
+        count: { type: integer }
+
+    # ── enums ──
+    VerificationStatus:
+      type: string
+      enum: [pending, under_review, verified, rejected, suspended]
+    ConsultationStatus:
+      type: string
+      enum: [booked, waiting, in_progress, completed, cancelled, no_show]
+    DocumentType:
+      type: string
+      enum: [license, id, degree]
+    ExceptionType:
+      type: string
+      enum: [day_off, custom_hours]
+    Audience:
+      type: string
+      enum: [patient, doctor]
+
+    # ── specialties ──
+    SpecialtyCreate:
+      type: object
+      required: [name, slug]
+      properties:
+        name: { type: string, maxLength: 120 }
+        slug: { type: string, maxLength: 140 }
+        description: { type: [string, 'null'] }
+    SpecialtyUpdate:
+      type: object
+      properties:
+        name: { type: string, maxLength: 120 }
+        description: { type: [string, 'null'] }
+    Specialty:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        slug: { type: string }
+        description: { type: [string, 'null'] }
+        createdAt: { type: string, format: date-time }
+    SpecialtyResponse:
+      type: object
+      properties:
+        success: { type: boolean, enum: [true] }
+        data: { $ref: '#/components/schemas/Specialty' }
+    SpecialtyListResponse:
+      type: object
+      properties:
+        success: { type: boolean, enum: [true] }
+        data:
+          type: array
+          items: { $ref: '#/components/schemas/Specialty' }
+        meta: { $ref: '#/components/schemas/PageMeta' }
+
+    # ── doctors ──
+    DoctorApply:
+      type: object
+      required: [headline, yearsExperience, languages, consultationFee, currency, timezone, defaultSlotMinutes]
+      properties:
+        headline: { type: string, maxLength: 160 }
+        bio: { type: [string, 'null'] }
+        yearsExperience: { type: integer, minimum: 0 }
+        languages:
+          type: array
+          items: { type: string }
+        consultationFee: { type: integer, minimum: 0, description: Minor units }
+        currency: { type: string, minLength: 3, maxLength: 3 }
+        defaultSlotMinutes: { type: integer, minimum: 1 }
+        timezone: { type: string, description: IANA timezone }
+        specialtyIds:
+          type: array
+          items: { type: string, format: uuid }
+    DoctorUpdate:
+      type: object
+      properties:
+        headline: { type: string, maxLength: 160 }
+        bio: { type: [string, 'null'] }
+        yearsExperience: { type: integer, minimum: 0 }
+        languages:
+          type: array
+          items: { type: string }
+        consultationFee: { type: integer, minimum: 0 }
+        currency: { type: string, minLength: 3, maxLength: 3 }
+        defaultSlotMinutes: { type: integer, minimum: 1 }
+        timezone: { type: string }
+        isAcceptingPatients: { type: boolean }
+    Doctor:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        userId: { type: integer, format: int64 }
+        headline: { type: string }
+        bio: { type: [string, 'null'] }
+        yearsExperience: { type: integer }
+        languages:
+          type: array
+          items: { type: string }
+        consultationFee: { type: integer, description: Minor units }
+        currency: { type: string }
+        defaultSlotMinutes: { type: integer }
+        timezone: { type: string }
+        verificationStatus: { $ref: '#/components/schemas/VerificationStatus' }
+        isAcceptingPatients: { type: boolean }
+        specialties:
+          type: array
+          items: { $ref: '#/components/schemas/Specialty' }
+        createdAt: { type: string, format: date-time }
+    DoctorPublic:
+      description: Public doctor shape (name hydrated from Identity; may be a placeholder if Identity is down)
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        displayName: { type: string }
+        headline: { type: string }
+        bio: { type: [string, 'null'] }
+        yearsExperience: { type: integer }
+        languages:
+          type: array
+          items: { type: string }
+        consultationFee: { type: integer }
+        currency: { type: string }
+        specialties:
+          type: array
+          items: { $ref: '#/components/schemas/Specialty' }
+    DoctorResponse:
+      type: object
+      properties:
+        success: { type: boolean, enum: [true] }
+        data: { $ref: '#/components/schemas/Doctor' }
+    DoctorPublicResponse:
+      type: object
+      properties:
+        success: { type: boolean, enum: [true] }
+        data: { $ref: '#/components/schemas/DoctorPublic' }
+    DoctorSearchListResponse:
+      type: object
+      properties:
+        success: { type: boolean, enum: [true] }
+        data:
+          type: array
+          items: { $ref: '#/components/schemas/DoctorPublic' }
+        meta: { $ref: '#/components/schemas/PageMeta' }
+
+    VerificationDocumentCreate:
+      type: object
+      required: [type, fileUrl]
+      properties:
+        type: { $ref: '#/components/schemas/DocumentType' }
+        fileUrl: { type: string, description: Storage key; served later as a signed URL }
+    VerificationDocument:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        type: { $ref: '#/components/schemas/DocumentType' }
+        signedUrl: { type: string, description: Signed, expiring URL to the document }
+        status: { type: string, enum: [pending, approved, rejected] }
+        reviewNote: { type: [string, 'null'] }
+        createdAt: { type: string, format: date-time }
+    VerificationDocumentResponse:
+      type: object
+      properties:
+        success: { type: boolean, enum: [true] }
+        data: { $ref: '#/components/schemas/VerificationDocument' }
+    DoctorApplication:
+      type: object
+      properties:
+        doctor: { $ref: '#/components/schemas/Doctor' }
+        documents:
+          type: array
+          items: { $ref: '#/components/schemas/VerificationDocument' }
+    DoctorApplicationResponse:
+      type: object
+      properties:
+        success: { type: boolean, enum: [true] }
+        data: { $ref: '#/components/schemas/DoctorApplication' }
+    DoctorApplicationListResponse:
+      type: object
+      properties:
+        success: { type: boolean, enum: [true] }
+        data:
+          type: array
+          items: { $ref: '#/components/schemas/DoctorApplication' }
+        meta: { $ref: '#/components/schemas/PageMeta' }
+    AdminReviewDecision:
+      type: object
+      properties:
+        note: { type: string, maxLength: 200 }
+    SuspendRequest:
+      type: object
+      required: [reason]
+      properties:
+        reason: { type: string, maxLength: 200 }
+
+    # ── schedule ──
+    WorkingHour:
+      type: object
+      required: [weekday, startTime, endTime]
+      properties:
+        id: { type: string, format: uuid }
+        weekday: { type: integer, minimum: 0, maximum: 6, description: 0 = Sunday }
+        startTime: { type: string, example: "09:00", description: Wall-clock in the doctor's tz }
+        endTime: { type: string, example: "17:00" }
+    WorkingHoursReplace:
+      type: object
+      required: [workingHours]
+      properties:
+        workingHours:
+          type: array
+          items: { $ref: '#/components/schemas/WorkingHour' }
+    WorkingHoursListResponse:
+      type: object
+      properties:
+        success: { type: boolean, enum: [true] }
+        data:
+          type: array
+          items: { $ref: '#/components/schemas/WorkingHour' }
+    ScheduleExceptionCreate:
+      type: object
+      required: [date, type]
+      properties:
+        date: { type: string, format: date }
+        type: { $ref: '#/components/schemas/ExceptionType' }
+        startTime: { type: [string, 'null'], description: Required when custom_hours }
+        endTime: { type: [string, 'null'] }
+        reason: { type: [string, 'null'], maxLength: 200 }
+    ScheduleException:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        date: { type: string, format: date }
+        type: { $ref: '#/components/schemas/ExceptionType' }
+        startTime: { type: [string, 'null'] }
+        endTime: { type: [string, 'null'] }
+        reason: { type: [string, 'null'] }
+    ScheduleExceptionResponse:
+      type: object
+      properties:
+        success: { type: boolean, enum: [true] }
+        data: { $ref: '#/components/schemas/ScheduleException' }
+    ScheduleExceptionListResponse:
+      type: object
+      properties:
+        success: { type: boolean, enum: [true] }
+        data:
+          type: array
+          items: { $ref: '#/components/schemas/ScheduleException' }
+        meta: { $ref: '#/components/schemas/PageMeta' }
+    ConsultationTypeCreate:
+      type: object
+      required: [name, durationMinutes, price]
+      properties:
+        name: { type: string, maxLength: 120 }
+        durationMinutes: { type: integer, minimum: 1, description: Slot size for computation }
+        price: { type: integer, minimum: 0, description: Minor units }
+    ConsultationTypeUpdate:
+      type: object
+      properties:
+        name: { type: string, maxLength: 120 }
+        durationMinutes: { type: integer, minimum: 1 }
+        price: { type: integer, minimum: 0 }
+    ConsultationType:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        durationMinutes: { type: integer }
+        price: { type: integer, description: Minor units }
+    ConsultationTypeResponse:
+      type: object
+      properties:
+        success: { type: boolean, enum: [true] }
+        data: { $ref: '#/components/schemas/ConsultationType' }
+    ConsultationTypeListResponse:
+      type: object
+      properties:
+        success: { type: boolean, enum: [true] }
+        data:
+          type: array
+          items: { $ref: '#/components/schemas/ConsultationType' }
+
+    # ── slots ──
+    Slot:
+      type: object
+      properties:
+        startsAt: { type: string, format: date-time, description: UTC instant }
+        endsAt: { type: string, format: date-time }
+    SlotListResponse:
+      type: object
+      properties:
+        success: { type: boolean, enum: [true] }
+        data:
+          type: array
+          items: { $ref: '#/components/schemas/Slot' }
+        meta:
+          type: object
+          properties:
+            doctorTimezone: { type: string }
+            patientTimezone: { type: string }
+            typeId: { type: string, format: uuid }
+            durationMinutes: { type: integer }
+
+    # ── patients ──
+    PatientUpdate:
+      type: object
+      properties:
+        dateOfBirth: { type: [string, 'null'], format: date }
+        gender: { type: [string, 'null'] }
+        bloodType: { type: [string, 'null'] }
+        allergies: { type: [string, 'null'] }
+        chronicConditions: { type: [string, 'null'] }
+        timezone: { type: string }
+    Patient:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        userId: { type: integer, format: int64 }
+        dateOfBirth: { type: [string, 'null'], format: date }
+        gender: { type: [string, 'null'] }
+        bloodType: { type: [string, 'null'] }
+        allergies: { type: [string, 'null'] }
+        chronicConditions: { type: [string, 'null'] }
+        timezone: { type: string }
+    PatientResponse:
+      type: object
+      properties:
+        success: { type: boolean, enum: [true] }
+        data: { $ref: '#/components/schemas/Patient' }
+
+    # ── consultations ──
+    ConsultationCreate:
+      type: object
+      required: [doctorId, typeId, startsAt]
+      properties:
+        doctorId: { type: string, format: uuid }
+        typeId: { type: string, format: uuid, description: Duration is derived from this type }
+        startsAt: { type: string, format: date-time, description: UTC; future-only, within 60-day horizon }
+        complaintText: { type: [string, 'null'] }
+    RescheduleRequest:
+      type: object
+      required: [startsAt]
+      properties:
+        startsAt: { type: string, format: date-time }
+    CancelRequest:
+      type: object
+      required: [reason]
+      properties:
+        reason: { type: string, maxLength: 200 }
+    NoShowRequest:
+      type: object
+      properties:
+        note: { type: string, maxLength: 200 }
+    Consultation:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        doctorId: { type: string, format: uuid }
+        patientId: { type: string, format: uuid }
+        typeId: { type: string, format: uuid }
+        startsAt: { type: string, format: date-time }
+        endsAt: { type: string, format: date-time }
+        status: { $ref: '#/components/schemas/ConsultationStatus' }
+        complaintText: { type: [string, 'null'] }
+        patientTimezone: { type: string }
+        roomId: { type: [string, 'null'], description: Set only within the session window }
+        joinedAt: { type: [string, 'null'], format: date-time }
+        cancelReason: { type: [string, 'null'] }
+        cancelledBy: { type: [integer, 'null'], format: int64 }
+        createdAt: { type: string, format: date-time }
+    ConsultationResponse:
+      type: object
+      properties:
+        success: { type: boolean, enum: [true] }
+        data: { $ref: '#/components/schemas/Consultation' }
+    ConsultationListResponse:
+      type: object
+      properties:
+        success: { type: boolean, enum: [true] }
+        data:
+          type: array
+          items: { $ref: '#/components/schemas/Consultation' }
+        meta: { $ref: '#/components/schemas/PageMeta' }
+
+    # ── records ──
+    MedicalRecordCreate:
+      type: object
+      properties:
+        chiefComplaint: { type: [string, 'null'] }
+        examinationNotes: { type: [string, 'null'] }
+        diagnosisText: { type: [string, 'null'] }
+        diagnosisCode: { type: [string, 'null'], description: ICD-10 }
+        treatmentPlan: { type: [string, 'null'] }
+        followUpInDays: { type: [integer, 'null'], minimum: 0 }
+    MedicalRecordUpdate:
+      description: Edits in-place if <24h; otherwise recorded as an append-only amendment.
+      type: object
+      properties:
+        chiefComplaint: { type: [string, 'null'] }
+        examinationNotes: { type: [string, 'null'] }
+        diagnosisText: { type: [string, 'null'] }
+        diagnosisCode: { type: [string, 'null'] }
+        treatmentPlan: { type: [string, 'null'] }
+        followUpInDays: { type: [integer, 'null'], minimum: 0 }
+        amendmentReason: { type: string, description: Required when amending (>=24h) }
+    MedicalRecord:
+      description: >
+        Clinical fields are present ONLY for the record's patient and the assigned doctor. Admin and
+        internal paths never receive clinical content.
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        consultationId: { type: string, format: uuid }
+        patientId: { type: string, format: uuid }
+        doctorId: { type: string, format: uuid }
+        chiefComplaint: { type: [string, 'null'] }
+        examinationNotes: { type: [string, 'null'] }
+        diagnosisText: { type: [string, 'null'] }
+        diagnosisCode: { type: [string, 'null'] }
+        treatmentPlan: { type: [string, 'null'] }
+        followUpInDays: { type: [integer, 'null'] }
+        isAmended: { type: boolean }
+        attachments:
+          type: array
+          items: { $ref: '#/components/schemas/RecordAttachment' }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+    MedicalRecordResponse:
+      type: object
+      properties:
+        success: { type: boolean, enum: [true] }
+        data: { $ref: '#/components/schemas/MedicalRecord' }
+    MedicalRecordListResponse:
+      type: object
+      properties:
+        success: { type: boolean, enum: [true] }
+        data:
+          type: array
+          items: { $ref: '#/components/schemas/MedicalRecord' }
+        meta: { $ref: '#/components/schemas/PageMeta' }
+    RecordAttachmentCreate:
+      type: object
+      required: [fileUrl, fileType]
+      properties:
+        fileUrl: { type: string, description: Storage key }
+        fileType: { type: string }
+        description: { type: [string, 'null'], maxLength: 200 }
+    RecordAttachment:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        signedUrl: { type: string, description: Signed, expiring URL }
+        fileType: { type: string }
+        description: { type: [string, 'null'] }
+        createdAt: { type: string, format: date-time }
+    RecordAttachmentResponse:
+      type: object
+      properties:
+        success: { type: boolean, enum: [true] }
+        data: { $ref: '#/components/schemas/RecordAttachment' }
+
+    # ── help ──
+    HelpArticleCreate:
+      type: object
+      required: [title, body, category, audience]
+      properties:
+        title: { type: string, maxLength: 200 }
+        body: { type: string }
+        category: { type: string, maxLength: 80 }
+        audience: { $ref: '#/components/schemas/Audience' }
+        isPublished: { type: boolean, default: false }
+    HelpArticleUpdate:
+      type: object
+      properties:
+        title: { type: string, maxLength: 200 }
+        body: { type: string }
+        category: { type: string, maxLength: 80 }
+        audience: { $ref: '#/components/schemas/Audience' }
+        isPublished: { type: boolean }
+    HelpArticle:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        title: { type: string }
+        body: { type: string }
+        category: { type: string }
+        audience: { $ref: '#/components/schemas/Audience' }
+        isPublished: { type: boolean }
+        createdAt: { type: string, format: date-time }
+    HelpArticleResponse:
+      type: object
+      properties:
+        success: { type: boolean, enum: [true] }
+        data: { $ref: '#/components/schemas/HelpArticle' }
+    HelpArticleListResponse:
+      type: object
+      properties:
+        success: { type: boolean, enum: [true] }
+        data:
+          type: array
+          items: { $ref: '#/components/schemas/HelpArticle' }
+        meta: { $ref: '#/components/schemas/PageMeta' }
+
+    # ── audit ──
+    AuditLog:
+      type: object
+      properties:
+        id: { type: integer, format: int64 }
+        actorUserId: { type: integer, format: int64 }
+        action: { type: string }
+        entityType: { type: string }
+        entityId: { type: [integer, 'null'], format: int64 }
+        metadata: { type: object, additionalProperties: true, description: Ids/context only — no clinical content or PII }
+        createdAt: { type: string, format: date-time }
+    AuditLogListResponse:
+      type: object
+      properties:
+        success: { type: boolean, enum: [true] }
+        data:
+          type: array
+          items: { $ref: '#/components/schemas/AuditLog' }
+        meta: { $ref: '#/components/schemas/PageMeta' }
+
+    # ── internal ──
+    InternalDoctorSummary:
+      description: Non-clinical summary keyed by Identity user_id.
+      type: object
+      properties:
+        userId: { type: integer, format: int64 }
+        doctorId: { type: string, format: uuid }
+        headline: { type: string }
+        verificationStatus: { $ref: '#/components/schemas/VerificationStatus' }
+        isAcceptingPatients: { type: boolean }
+        specialties:
+          type: array
+          items: { type: string }
+        consultationFee: { type: integer, description: Minor units }
+        currency: { type: string }
+    InternalDoctorSummaryResponse:
+      type: object
+      properties:
+        success: { type: boolean, enum: [true] }
+        data: { $ref: '#/components/schemas/InternalDoctorSummary' }
