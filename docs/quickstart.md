@@ -14,25 +14,27 @@ related: [system-design, scheduling-and-slots, api]
 Learning-oriented happy path: run the service, then walk a patient from **discovery → slots →
 booking**.
 
-> ⚠️ Docs-first repo: application code is created later by the workflow (`/develop`). Commands and
-> requests below marked `(planned)` show the intended shape; the API contract they follow is real —
+> ⚠️ The **infrastructure skeleton is scaffolded and runs** (app boots, `/api/health` is live, migrations
+> apply with `btree_gist` + `pgcrypto` enabled). The **discovery/booking endpoints below are `(planned)`**
+> — added per module by `/develop`; their contract is already fixed by
 > [`contracts/openapi.yaml`](../contracts/openapi.yaml).
 
 ## 1. Prerequisites
-- Node 20+, PostgreSQL 16 (with **`btree_gist`** available), Redis 7.
+- Node 20+, Docker (for Postgres 16 + Redis 7). `btree_gist` is enabled by the first migration.
 - A reachable **Identity** service for name hydration and login (search works degraded without it;
   see [integration-and-resilience.md](./architecture/integration-and-resilience.md)).
 
-## 2. Configure & run
+## 2. Configure & run (works today)
 ```bash
-cp .env.example .env     # (planned) DATABASE_URL, REDIS_URL, JWT_PUBLIC_KEY,
-                         # SERVICE_CLIENT_ID, SERVICE_CLIENT_SECRET, IDENTITY_BASE_URL, file-signing keys
-npm install              # (planned)
-npm run migrate          # (planned) creates tables + CREATE EXTENSION btree_gist + the overlap exclusion constraint
-npm run dev              # (planned) starts on PORT
+cp .env.example .env             # fill: DATABASE_URL, REDIS_URL, JWT_ACCESS_PUBLIC_KEY,
+                                 # SERVICE_CLIENT_ID, SERVICE_CLIENT_SECRET, IDENTITY_BASE_URL, S3_BUCKET, S3_REGION
+docker compose up -d postgres redis
+npm install
+npm run migrate                  # applies migrations (enables btree_gist + pgcrypto)
+npm run dev                      # starts on PORT with reload
 ```
-Sanity check: `curl http://localhost:$PORT/api/health` → `200 {"status":"ok"}` once Postgres + Redis
-are up.
+Sanity check: `curl http://localhost:$PORT/api/health` → `{"status":"ok","dependencies":{...}}`.
+Run tests: `npm test` (unit) · `npm run test:integration` (real DB/Redis).
 
 ## 3. Authenticate
 You act as a patient with a **user JWT** issued by Identity (Care validates it locally against the

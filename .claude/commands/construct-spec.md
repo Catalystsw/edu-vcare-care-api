@@ -10,6 +10,9 @@ model: inherit
 
 Target: **$ARGUMENTS**
 
+> ## 🚦 DOC PLACEMENT — SERVICE docs are SCOPED · HUB docs are GENERAL (binding · hub ADR 0004)
+> A module spec is a **SCOPED** service doc — it belongs in this repo (`docs/<module>/spec.md`) and covers only this service's module. It must **not** absorb **GENERAL / platform** content (architecture overview, capacity model, deployment topology, NFR/SLO, cross-service ADRs) — that lives in the **HUB** (`../vcare-hub/architecture/`); reference it, never restate it. Test: *would another service need this doc?* YES = hub, NO = service. See [hub ADR 0004](../../../vcare-hub/adr/0004-doc-altitude-split.md).
+
 1. Confirm the module slug from the argument. Check whether `docs/<module>/brainstorm.md` exists (from `/brainstorm`) and whether a `docs/<module>/spec.md` already exists (this may be a revision).
    **Parallel recon (only when the module is cross-cutting or cross-service — be token-smart):** if the spec must reconcile several large sources at once (CLAUDE.md domain rules + `contracts/openapi.yaml` + the **hub** at `../vcare-hub` + a sibling service's contract), dispatch parallel reader subagents (`subagent_type: Explore`), one per source, each returning a tight digest (relevant rules, existing endpoints, the cross-service integration cases that touch this module). Pass those digests into the spec-author prompt so it doesn't re-read everything. For a small single-module spec, **skip this** — the spec-author reads the sources itself.
 2. **Dispatch the `flow-spec-author` subagent** (Task tool, `subagent_type: flow-spec-author`) with a prompt that includes:

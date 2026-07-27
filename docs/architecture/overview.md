@@ -11,6 +11,11 @@ related: [system-design, data-model, integration-and-resilience]
 
 # Architecture Overview
 
+> **Service-altitude doc.** This describes **Care's** role and boundaries. For the **platform**
+> architecture (system-of-systems, capacity model, deployment topology, NFR/SLO), start at the hub:
+> [`../vcare-hub/architecture/overview.md`](../../../vcare-hub/architecture/overview.md). Placement rule:
+> [hub ADR 0004](../../../vcare-hub/adr/0004-doc-altitude-split.md).
+
 The "why" and the shape. Detail lives in the sibling shards; this doc holds the map and the
 boundaries.
 

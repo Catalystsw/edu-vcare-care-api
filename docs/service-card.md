@@ -22,12 +22,14 @@ sync_to_hub: catalog/care-service.card.md
 | **Owner** | care-team |
 | **Status** | active |
 | **Tier** | 1 (sync, critical path — search/booking hot paths) |
-| **Runtime** | Node.js + TypeScript, Express v5 |
-| **Datastore** | PostgreSQL (own schema, `btree_gist` overlap exclusion) + Redis (idempotency, cached availability, profile hydration) |
+| **Runtime** | Node.js + TypeScript, Express v5; deployed on AWS ECS Fargate behind an ALB (autoscaled on request/concurrency) |
+| **Datastore** | PostgreSQL Multi-AZ (own schema, `btree_gist` overlap exclusion) + read replica, Redis (idempotency, cached availability, profile hydration), object storage (S3) for files |
+| **Scale target** | ~3,000 doctors · ~3,000 bookings/day · ~300 peak concurrent consultations — read/query-bound (see [architecture/capacity.md](./architecture/capacity.md)) |
 
 ## Responsibilities
 Owns the **medical marketplace**: doctor profiles + credentials, specialties, schedules,
-consultations and video sessions, medical records, and help content. Computes availability per
+consultations (doctor-supplied meeting links — no video-provider integration), medical records, and
+help content. Computes availability per
 request (**slots are never stored**) and guarantees a doctor can never be double-booked. Holds only
 `user_id` **references** to Identity — never a password, never a token, never an Identity DB read.
 
@@ -35,7 +37,7 @@ request (**slots are never stored**) and guarantees a doctor can never be double
 Profiles & credentials: `doctor_profiles`, `verification_documents`, `patient_profiles`.
 Catalog & schedule: `specialties`, `doctor_specialties`, `working_hours`, `schedule_exceptions`,
 `consultation_types`. Consultations & clinical: `consultations`, `medical_records`,
-`record_attachments`. Content & audit: `help_articles`, `audit_logs`. See
+`medical_record_amendments`, `record_attachments`. Content & audit: `help_articles`, `audit_logs`. See
 [architecture/data-model.md](./architecture/data-model.md).
 
 ## Depends on

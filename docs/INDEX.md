@@ -33,15 +33,23 @@ folder tree).
 | [architecture/consultations-lifecycle.md](./architecture/consultations-lifecycle.md) | the state machine + guards (policy windows, no-show grace, waiting room) | explanation |
 | [architecture/medical-records.md](./architecture/medical-records.md) | completed-only, assigned-doctor-only, append-only-after-24h, audit, signed URLs | explanation |
 | [architecture/discovery-search.md](./architecture/discovery-search.md) | search filters, sort, eligibility filter, hot-path indexing + caching | explanation |
+| [architecture/capacity.md](./architecture/capacity.md) | Care-specific sizing, the slot-computation constraint, storage growth | explanation |
+| [architecture/operations.md](./architecture/operations.md) | Care-specific bottlenecks → mitigations, deployment specifics | explanation |
 | [architecture/integration-and-resilience.md](./architecture/integration-and-resilience.md) | service-token flow + the three Identity cases (degrade vs must-not-degrade) | explanation |
 | [architecture/security-and-privacy.md](./architecture/security-and-privacy.md) | RBAC + ownership, admin-never-clinical, 404-not-403, audit, signed URLs | explanation |
 | [architecture/observability.md](./architecture/observability.md) | structured logs, correlation propagation, health checks | how-to |
 | [architecture/future.md](./architecture/future.md) | Phase-2 AI service (draft-the-doctor-confirms) and future events | explanation |
 
-## Per-module workflow (created later by `/develop`)
+## Per-module workflow (`docs/<module>/`)
 The per-module dev + review loop (`/brainstorm → /construct-spec → /develop → /write-tests →
 /manual-qa → /review-code → /update-docs`) writes `docs/<module>/{brainstorm,spec,tasks,manual-qa}.md`
-and `docs/<module>/reviews/`. No module folders exist yet — they appear as modules are built.
+and `docs/<module>/reviews/`.
+
+| Module | Read it when you need to… | Status |
+|---|---|---|
+| [bootstrap/](./bootstrap/) | understand the app skeleton + cross-cutting infra (lib/pkg, server, health, docker, CI, tests) | implemented |
+
+Domain modules (doctors, scheduling, consultations, records, …) appear here as they are built.
 
 ## Contracts (source of truth — prose above derives from these)
 | Contract | Defines |

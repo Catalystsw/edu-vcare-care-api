@@ -34,7 +34,7 @@ The consultation state machine and the guards on every transition. Rules trace t
 |---|---|---|---|
 | create → `booked` | `POST /consultations` | patient (verified email) | booking guards — see [scheduling-and-slots.md](./scheduling-and-slots.md) |
 | `booked` → `waiting` | `PATCH /consultations/:id/join` (patient) | participant | only within the session window; sets `joined_at` |
-| `waiting` → `in_progress` | `PATCH /consultations/:id/start` | assigned doctor | doctor present; within session window; opens `room_id` |
+| `waiting` → `in_progress` | `PATCH /consultations/:id/start` | assigned doctor | doctor present; within session window |
 | `in_progress` → `completed` | `PATCH /consultations/:id/complete` | assigned doctor | unlocks record creation (§13.13) |
 | any active → `cancelled` | `PATCH /consultations/:id/cancel` | participant / admin | policy window (below); records `cancel_reason`, `cancelled_by` |
 | active → `no_show` | `PATCH /consultations/:id/no-show` | assigned doctor / admin | only **after** `starts_at` + grace (§13.11) |
@@ -55,11 +55,13 @@ The consultation state machine and the guards on every transition. Rules trace t
 consultation is still `booked`/`waiting` and marking no-show is rejected — this prevents a doctor
 closing out a patient who is merely early or still within the grace.
 
-## 5. Waiting room & the video window
+## 5. Waiting room & the meeting link
 - `GET /consultations/waiting-room` lists the doctor's currently `waiting` patients.
-- The **video room opens only within the session window** (§13.12). `join`/`start` set `joined_at`
-  and `room_id`; outside the window the room handle is not issued even to a participant. The video
-  provider itself is external (out of scope, §19) — Care only gates access to the room.
+- **Care integrates no video provider.** The assigned doctor sets a **`meeting_url`** (their own
+  conferencing link) via `PATCH /consultations/:id/meeting-link` when confirming the appointment. The
+  link is **surfaced only within the session window** (§13.12): `join` sets `joined_at` and returns the
+  `meeting_url` to a participant; outside the window Care does not hand it out. Care stores and gates the
+  link but never validates or hosts the meeting. See [ADR 0009](../adr/0009-doctor-supplied-meeting-link.md).
 
 ## 6. Idempotency & transactions
 All state-changing consultation endpoints are Redis-idempotent; booking, reschedule, and cancel use

@@ -66,8 +66,10 @@ Uploaded credentials awaiting admin review.
 | `reviewed_by` | `BIGINT NULL` | Identity user_id of the admin reviewer |
 | `review_note` | `TEXT NULL` | |
 | `created_at` / `updated_at` | `TIMESTAMPTZ NOT NULL DEFAULT now()` | |
+| `deleted_at` | `TIMESTAMPTZ NULL` | soft-delete — these are sensitive credential files; hard delete never exposed |
 
-FK: `fk_verification_documents_doctor_id` + `idx_verification_documents_doctor_id`.
+FK: `fk_verification_documents_doctor_id` + `idx_verification_documents_doctor_id`. The stored
+`file_url` is an object-storage **key**; uploads/downloads use presigned expiring URLs (ADR 0006).
 
 ### `specialties`
 Global catalog.
@@ -91,11 +93,14 @@ Join: which specialties a doctor holds.
 | `id` | `BIGSERIAL` PK | |
 | `doctor_id` | `BIGINT NOT NULL` | FK → `doctor_profiles(id)` |
 | `specialty_id` | `BIGINT NOT NULL` | FK → `specialties(id)` |
-| `is_primary` | `BOOLEAN NOT NULL` | at most one primary per doctor (enforced in service) |
+| `is_primary` | `BOOLEAN NOT NULL` | at most one primary per doctor — **DB-enforced** (partial unique index) |
 | `created_at` | `TIMESTAMPTZ NOT NULL DEFAULT now()` | |
 
 Indexes: `uq_doctor_specialties_doctor_id_specialty_id`; `idx_doctor_specialties_specialty_id`
-(supports "doctors in specialty X" on the search hot path); `idx_doctor_specialties_doctor_id`.
+(supports "doctors in specialty X" on the search hot path); `idx_doctor_specialties_doctor_id`;
+`uq_doctor_specialties_one_primary` — **partial unique** `(doctor_id) WHERE is_primary` so the
+"one primary specialty per doctor" rule is a DB invariant, not an app check (consistent with the
+non-overlap philosophy).
 
 ---
 
@@ -132,6 +137,13 @@ Overrides for specific dates (days off or custom hours).
 
 FK: `fk_schedule_exceptions_doctor_id` + `idx_schedule_exceptions_doctor_id_date` (composite,
 supports the availability window read for a date range).
+
+Table CHECK `chk_schedule_exceptions_shape` makes the `type` self-consistent (a `custom_hours` row
+must carry both times; a `day_off` row must carry neither) — the column-level CHECK alone cannot:
+```sql
+CHECK ( (type = 'custom_hours' AND start_time IS NOT NULL AND end_time IS NOT NULL)
+     OR (type = 'day_off'      AND start_time IS NULL     AND end_time IS NULL) )
+```
 
 ### `consultation_types`
 Named offerings; **duration and price live here, not globally.**
@@ -182,11 +194,14 @@ The booking. **This table carries the overlap invariant.**
 | `patient_id` | `BIGINT NOT NULL` | FK → `patient_profiles(id)` |
 | `type_id` | `BIGINT NOT NULL` | FK → `consultation_types(id)` |
 | `starts_at` | `TIMESTAMPTZ NOT NULL` | UTC; future-only at insert |
-| `ends_at` | `TIMESTAMPTZ NOT NULL CHECK (ends_at > starts_at)` | derived from the type's duration |
+| `ends_at` | `TIMESTAMPTZ NOT NULL CHECK (ends_at > starts_at)` | derived from the duration snapshot |
+| `duration_minutes` | `INT NOT NULL CHECK (duration_minutes > 0)` | **snapshot** of the type's duration at booking (gives `ends_at` provenance) — ADR 0005 |
+| `price_amount` | `INT NOT NULL CHECK (price_amount >= 0)` | **snapshot** of the type's price at booking, **minor units** — ADR 0005 |
+| `currency` | `VARCHAR(3) NOT NULL` | **snapshot** of the doctor's currency at booking — ADR 0005 |
 | `status` | `VARCHAR(16) NOT NULL CHECK (status IN ('booked','waiting','in_progress','completed','cancelled','no_show'))` | |
 | `complaint_text` | `TEXT NULL` | patient's chief complaint at booking |
 | `patient_timezone` | `VARCHAR(64) NOT NULL` | snapshot of the patient's tz at booking |
-| `room_id` | `VARCHAR(120) NULL` | video room handle (third-party); set within the session window |
+| `meeting_url` | `TEXT NULL` | **doctor-supplied** video meeting link (Care integrates no video provider); set by the assigned doctor, surfaced on `join` within the session window — ADR 0009 |
 | `joined_at` | `TIMESTAMPTZ NULL` | |
 | `cancel_reason` | `VARCHAR(200) NULL` | |
 | `cancelled_by` | `BIGINT NULL` | Identity user_id who cancelled |
@@ -236,13 +251,35 @@ One per **completed** consultation; append-only after 24h (amendments only).
 | `diagnosis_code` | `VARCHAR(16) NULL` | ICD-10 code |
 | `treatment_plan` | `TEXT NULL` | clinical |
 | `follow_up_in_days` | `INT NULL CHECK (follow_up_in_days IS NULL OR follow_up_in_days >= 0)` | |
+| `is_amended` | `BOOLEAN NOT NULL DEFAULT false` | set true once an amendment exists (cheap read; source of truth is the amendments table) |
 | `created_at` / `updated_at` | `TIMESTAMPTZ NOT NULL DEFAULT now()` | |
 | `deleted_at` | `TIMESTAMPTZ NULL` | soft-delete |
 
 Indexes: `uq_medical_records_consultation_id` (partial, `WHERE deleted_at IS NULL`) — one record per
 consultation; `idx_medical_records_patient_id` (patient reading own history);
-`idx_medical_records_doctor_id`. Amendments after the 24h freeze are new appended rows/notes, never
-in-place overwrites — see [medical-records.md](./medical-records.md).
+`idx_medical_records_doctor_id`. Edits **< 24h** happen in place; **≥ 24h** clinical fields freeze and
+a correction is a new `medical_record_amendments` row (below), never an in-place overwrite — ADR 0004
+and [medical-records.md](./medical-records.md).
+
+### `medical_record_amendments`
+Append-only corrections to a frozen record (ADR 0004). The base `medical_records` row stays authoritative;
+each amendment is an immutable, attributed change that preserves prior clinical text.
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | `BIGSERIAL` PK | |
+| `public_id` | `UUID NOT NULL DEFAULT gen_random_uuid()` | |
+| `record_id` | `BIGINT NOT NULL` | FK → `medical_records(id)` |
+| `amended_by` | `BIGINT NOT NULL` | Identity user_id of the **assigned** doctor |
+| `amendment_reason` | `VARCHAR(500) NOT NULL` | why the correction was made (required) |
+| `chief_complaint` / `examination_notes` / `diagnosis_text` / `treatment_plan` | `TEXT NULL` | snapshot of the changed clinical fields (only what changed) |
+| `diagnosis_code` | `VARCHAR(16) NULL` | ICD-10, if changed |
+| `follow_up_in_days` | `INT NULL CHECK (follow_up_in_days IS NULL OR follow_up_in_days >= 0)` | if changed |
+| `created_at` | `TIMESTAMPTZ NOT NULL DEFAULT now()` | |
+
+FK: `fk_medical_record_amendments_record_id` + `idx_medical_record_amendments_record_id`
+(composite `(record_id, created_at)` — amendment history newest-first). Append-only: no `updated_at`,
+no soft-delete. Every amendment is audited to `audit_logs`.
 
 ### `record_attachments`
 
@@ -251,10 +288,11 @@ in-place overwrites — see [medical-records.md](./medical-records.md).
 | `id` | `BIGSERIAL` PK | |
 | `public_id` | `UUID NOT NULL DEFAULT gen_random_uuid()` | |
 | `record_id` | `BIGINT NOT NULL` | FK → `medical_records(id)` |
-| `file_url` | `TEXT NOT NULL` | storage key; served via **signed expiring URL** |
+| `file_url` | `TEXT NOT NULL` | object-storage **key**; upload/download via presigned expiring URL (ADR 0006) |
 | `file_type` | `VARCHAR(60) NOT NULL` | MIME type |
 | `description` | `VARCHAR(200) NULL` | |
 | `created_at` | `TIMESTAMPTZ NOT NULL DEFAULT now()` | |
+| `deleted_at` | `TIMESTAMPTZ NULL` | soft-delete — sensitive clinical files; hard delete never exposed |
 
 FK: `fk_record_attachments_record_id` + `idx_record_attachments_record_id`.
 
@@ -301,7 +339,13 @@ Indexes: `idx_audit_logs_entity_type_entity_id` (audit trail for a resource);
   interpreted in the doctor's `timezone`; all instants (`consultations.starts_at`, all
   `*_at`) are `TIMESTAMPTZ` UTC.
 - **Money is `INT` minor units** (`consultation_fee`, `price`) with a `currency` on the profile.
-- **Soft-delete** only on profiles + records; hard delete is never exposed. Uniqueness on
-  soft-deletable rows is a partial unique index `WHERE deleted_at IS NULL`.
-- **Non-overlap is a DB invariant**, not an app check (see the exclusion constraint above).
+- **Soft-delete** on profiles, records, and the two sensitive-file tables (`verification_documents`,
+  `record_attachments`); hard delete is never exposed. Uniqueness on soft-deletable rows is a partial
+  unique index `WHERE deleted_at IS NULL`.
+- **DB invariants, not app checks:** non-overlap (`excl_consultations_no_overlap`), one-primary-specialty
+  (`uq_doctor_specialties_one_primary`), and `schedule_exceptions` shape (`chk_schedule_exceptions_shape`).
+- **Money is snapshotted at booking** onto `consultations` (`price_amount`, `currency`, `duration_minutes`)
+  so a later `consultation_types` edit never rewrites a past booking's terms (ADR 0005).
+- **Files live in object storage**, not Postgres — the DB holds keys; access is via presigned expiring
+  URLs (ADR 0006).
 - No `SELECT *`; every list is cursor-paginated and every filter is index-backed (CLAUDE.md §17).

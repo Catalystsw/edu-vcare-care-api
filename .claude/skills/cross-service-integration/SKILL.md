@@ -5,6 +5,9 @@ description: Use when building or calling an internal (`/internal/*`) endpoint, 
 
 # Cross-service integration
 
+> ## 🚦 DOC PLACEMENT — SERVICE docs are SCOPED · HUB docs are GENERAL (binding · hub ADR 0004)
+> Cross-service work is exactly where docs get misfiled. **GENERAL / platform** content — the integration cases + their failure policies, a shared endpoint's contract, platform capacity/deployment/NFR-SLO, landscape, data-ownership, cross-service ADRs — is **HUB** content (`../vcare-hub/architecture/`), **never** a single service's `docs/`. A service keeps only its **SCOPED** side (its `/internal/*` endpoint behavior, its token use) and links UP. Test: *would another service need this doc?* YES = hub, NO = service. Rule: [hub ADR 0004](../../../../vcare-hub/adr/0004-doc-altitude-split.md).
+
 Two independently deployable services, **each with its own database**, talk over HTTP. This skill is the binding playbook for every call that crosses the boundary. The contracts themselves live in the hub (`../vcare-hub/contracts/`, `architecture/landscape.md`).
 
 ## Non-negotiable trust model

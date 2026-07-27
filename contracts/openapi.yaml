@@ -43,11 +43,31 @@ tags:
     description: Audit trail
   - name: internal
     description: Service-to-service endpoints (service token only)
+  - name: ops
+    description: Operational endpoints (health) for load-balancer probes and on-call triage.
 
 security:
   - cookieAuth: []
 
 paths:
+  /api/health:
+    get:
+      tags: [ops]
+      summary: Health check (DB + Redis; Identity reachability non-fatal)
+      operationId: health
+      security: []
+      responses:
+        '200':
+          description: Healthy.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HealthResponse' }
+        '503':
+          description: Degraded (a fatal dependency is down).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HealthResponse' }
+
   # ─────────────────────────────── specialties ───────────────────────────────
   /specialties:
     get:
@@ -166,10 +186,26 @@ paths:
                 $ref: '#/components/schemas/DoctorResponse'
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+  /doctors/me/documents/upload-url:
+    post:
+      tags: [doctors]
+      summary: Mint a presigned PUT URL + key for a verification document (ADR 0006)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UploadUrlRequest' }
+      responses:
+        '200':
+          description: Presigned upload URL + key.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UploadUrlResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
   /doctors/me/documents:
     post:
       tags: [doctors]
-      summary: Upload a verification document
+      summary: Record an uploaded verification document (by key)
       requestBody:
         required: true
         content:
@@ -771,10 +807,30 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
+  /consultations/{id}/meeting-link:
+    patch:
+      tags: [consultations]
+      summary: Set/update the doctor-supplied video meeting link (assigned doctor)
+      parameters:
+        - $ref: '#/components/parameters/pathPublicId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/MeetingLinkUpdate' }
+      responses:
+        '200':
+          description: Meeting link set.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ConsultationResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
   /consultations/{id}/join:
     patch:
       tags: [consultations]
-      summary: Join the consultation (opens the room only within the session window)
+      summary: Join the consultation (surfaces the doctor's meeting link only within the session window)
       parameters:
         - $ref: '#/components/parameters/pathPublicId'
       responses:
@@ -927,10 +983,45 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+  /records/{id}/amendments:
+    get:
+      tags: [records]
+      summary: List a record's amendment history (assigned doctor or the patient; audited)
+      parameters:
+        - $ref: '#/components/parameters/pathPublicId'
+      responses:
+        '200':
+          description: Amendment history (newest first).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MedicalRecordResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /records/{id}/attachments/upload-url:
+    post:
+      tags: [records]
+      summary: Mint a presigned PUT URL + key for a record attachment (ADR 0006)
+      parameters:
+        - $ref: '#/components/parameters/pathPublicId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UploadUrlRequest' }
+      responses:
+        '200':
+          description: Presigned upload URL + key.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UploadUrlResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
   /records/{id}/attachments:
     post:
       tags: [records]
-      summary: Add an attachment (assigned doctor; audited)
+      summary: Record an uploaded attachment by key (assigned doctor; audited)
       parameters:
         - $ref: '#/components/parameters/pathPublicId'
       requestBody:
@@ -1585,6 +1676,35 @@ components:
       type: object
       properties:
         note: { type: string, maxLength: 200 }
+    HealthResponse:
+      type: object
+      properties:
+        status: { type: string, enum: [ok, degraded, unhealthy] }
+        dependencies:
+          type: object
+          properties:
+            postgres: { type: string, enum: [up, down] }
+            redis: { type: string, enum: [up, down] }
+            identity: { type: string, enum: [up, down], description: Non-fatal — hydration degrades if down }
+    MeetingLinkUpdate:
+      type: object
+      required: [meetingUrl]
+      properties:
+        meetingUrl: { type: string, format: uri, description: Doctor-supplied video meeting link }
+    UploadUrlRequest:
+      type: object
+      required: [fileType]
+      properties:
+        fileType: { type: string, description: MIME type of the file to upload }
+    UploadUrlResponse:
+      type: object
+      properties:
+        success: { type: boolean, enum: [true] }
+        data:
+          type: object
+          properties:
+            uploadUrl: { type: string, format: uri, description: Short-lived presigned PUT URL }
+            key: { type: string, description: Object-storage key to pass back to the create endpoint }
     Consultation:
       type: object
       properties:
@@ -1597,7 +1717,10 @@ components:
         status: { $ref: '#/components/schemas/ConsultationStatus' }
         complaintText: { type: [string, 'null'] }
         patientTimezone: { type: string }
-        roomId: { type: [string, 'null'], description: Set only within the session window }
+        durationMinutes: { type: integer, description: Snapshot of the type's duration at booking }
+        priceAmount: { type: integer, description: Snapshot of the price at booking (minor units) }
+        currency: { type: string, description: Snapshot of the currency at booking (ISO 4217) }
+        meetingUrl: { type: [string, 'null'], description: Doctor-supplied video link; surfaced on join within the session window }
         joinedAt: { type: [string, 'null'], format: date-time }
         cancelReason: { type: [string, 'null'] }
         cancelledBy: { type: [integer, 'null'], format: int64 }

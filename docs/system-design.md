@@ -29,6 +29,8 @@ check). This file is a **router** — the detail is sharded so one doc does one 
 | [architecture/consultations-lifecycle.md](./architecture/consultations-lifecycle.md) | trace the consultation state machine and its guards |
 | [architecture/medical-records.md](./architecture/medical-records.md) | understand clinical-record rules (completed-only, append-only, audit, signed URLs) |
 | [architecture/discovery-search.md](./architecture/discovery-search.md) | understand search filters, eligibility, and hot-path indexing/caching |
+| [architecture/capacity.md](./architecture/capacity.md) | Care-specific sizing — the slot-computation constraint, load profile, storage growth |
+| [architecture/operations.md](./architecture/operations.md) | Care-specific bottlenecks → mitigations and its deployment specifics |
 | [architecture/integration-and-resilience.md](./architecture/integration-and-resilience.md) | understand the Identity service-token flow and the three cross-service cases |
 | [architecture/security-and-privacy.md](./architecture/security-and-privacy.md) | understand RBAC + ownership, admin-never-clinical, 404-not-403, and audit |
 | [architecture/observability.md](./architecture/observability.md) | understand logging, correlation propagation, and health checks |

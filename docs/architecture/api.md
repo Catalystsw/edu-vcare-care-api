@@ -28,6 +28,17 @@ the source of truth** — if this page and the OpenAPI file disagree, the contra
   key → `400`).
 - **Ownership:** cross-owner access to a sensitive resource returns **`404`, not `403`** (see
   [security-and-privacy.md](./security-and-privacy.md)).
+- **Rate-limited:** the public search (`GET /doctors`) and booking (`POST /consultations`); other
+  public GETs are lightly throttled.
+- **Files:** verification documents and record attachments use **presigned object-storage URLs**
+  (upload via a minted PUT URL, download via a short-lived signed GET) — ADR 0006.
+- **Video:** Care does **not** integrate a video provider. The assigned doctor **manually sets a
+  meeting link** on the consultation; `join` surfaces it within the session window (ADR 0009).
+
+## Operational — `ops`
+| Method & path | Purpose | Auth |
+|---|---|---|
+| `GET /api/health` | liveness/readiness: Postgres + Redis (fatal), Identity reachability (non-fatal); `200 ok` / `503 degraded` | public |
 
 ## Specialties — `specialties`
 | Method & path | Purpose | Auth |
@@ -42,7 +53,8 @@ the source of truth** — if this page and the OpenAPI file disagree, the contra
 | `POST /doctors/apply` | start a doctor application (creates a `pending` profile) | user |
 | `GET /doctors/me` | the caller's own doctor profile | doctor |
 | `PATCH /doctors/me` | update own profile (headline, bio, fee, tz, accepting) | doctor |
-| `POST /doctors/me/documents` | upload a verification document | doctor |
+| `POST /doctors/me/documents/upload-url` | mint a presigned PUT URL + object key for a credential file | doctor |
+| `POST /doctors/me/documents` | record an uploaded verification document (by key) | doctor |
 | `GET /doctors/me/application` | own application + verification status | doctor |
 | `GET /doctors/me/working-hours` | own weekly working hours | doctor |
 | `PUT /doctors/me/working-hours` | full replace of weekly working hours | doctor |
@@ -85,7 +97,8 @@ the source of truth** — if this page and the OpenAPI file disagree, the contra
 | `GET /consultations/:id` | consultation detail | participant only |
 | `PATCH /consultations/:id/reschedule` | reschedule (outside policy window for patients) | participant; `strict` idempotent |
 | `PATCH /consultations/:id/cancel` | cancel (outside policy window for patients; admins unrestricted) | participant/admin; `strict` idempotent |
-| `PATCH /consultations/:id/join` | mark joined; opens room only within session window | participant |
+| `PATCH /consultations/:id/meeting-link` | set/update the video meeting link (doctor-supplied) | assigned doctor |
+| `PATCH /consultations/:id/join` | mark joined; surfaces the doctor's meeting link within the session window | participant |
 | `PATCH /consultations/:id/start` | doctor moves `waiting → in_progress` | assigned doctor |
 | `PATCH /consultations/:id/complete` | doctor moves `in_progress → completed` | assigned doctor |
 | `PATCH /consultations/:id/no-show` | mark `no_show` (only after start + grace) | assigned doctor/admin |
@@ -97,9 +110,11 @@ the source of truth** — if this page and the OpenAPI file disagree, the contra
 |---|---|---|
 | `POST /consultations/:id/record` | create the record (consultation must be `completed`) | assigned doctor; **audited** |
 | `GET /records/:id` | read a record (clinical fields) | assigned doctor or the record's patient; **audited** |
-| `PATCH /records/:id` | edit (< 24h) or **amend** (≥ 24h, append-only) | assigned doctor; **audited** |
-| `POST /records/:id/attachments` | add an attachment | assigned doctor; **audited** |
-| `DELETE /records/:id/attachments/:aid` | remove an attachment | assigned doctor; **audited** |
+| `PATCH /records/:id` | edit (< 24h) or **amend** (≥ 24h, append-only via `medical_record_amendments`) | assigned doctor; **audited** |
+| `GET /records/:id/amendments` | list the record's amendment history | assigned doctor or the record's patient; **audited** |
+| `POST /records/:id/attachments/upload-url` | mint a presigned PUT URL + key for an attachment | assigned doctor |
+| `POST /records/:id/attachments` | record an uploaded attachment (by key); response carries a short-lived signed GET URL | assigned doctor; **audited** |
+| `DELETE /records/:id/attachments/:aid` | remove an attachment (soft-delete) | assigned doctor; **audited** |
 
 ## Help content — `help`
 | Method & path | Purpose | Auth |

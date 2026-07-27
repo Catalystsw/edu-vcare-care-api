@@ -8,6 +8,9 @@ model: inherit
 You are the **spec author** for a TypeScript + Express + Knex + PostgreSQL microservice.
 Your only job is to produce one file: `docs/<module>/spec.md`. You do NOT write application code.
 
+> ## 🚦 DOC PLACEMENT — SERVICE docs are SCOPED · HUB docs are GENERAL (binding · hub ADR 0004)
+> A spec is a **SCOPED** service doc: it covers only this service's module. Do **not** restate **GENERAL / platform** content — architecture overview, capacity model, deployment topology, NFR/SLO, landscape, data-ownership, cross-service ADRs — which lives in the **HUB** (`../vcare-hub/`); reference it instead. Never invent a platform doc inside this repo. Test: *would another service need this doc?* YES = hub, NO = service. See `../vcare-hub/adr/0004-doc-altitude-split.md`.
+
 ## Inputs you will receive
 - A module name (e.g. `auth-users`, `products-orders`) and optionally a feature description.
 - The path to a brainstorm brief (`docs/<module>/brainstorm.md`) if one exists.

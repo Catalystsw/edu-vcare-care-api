@@ -1,0 +1,60 @@
+# Local dev stack for the Care service: app + Postgres 16 + Redis 7.
+# Bring up datastores only:   docker compose up postgres redis
+# Bring up everything:        docker compose up --build
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: care
+    ports:
+      - '5432:5432'
+    volumes:
+      - care_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U postgres -d care']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7
+    ports:
+      - '6379:6379'
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  app:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      PORT: '3000'
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/care
+      REDIS_URL: redis://redis:6379
+      # Replace with Identity's real RS256 public key (single line, \n escapes).
+      JWT_ACCESS_PUBLIC_KEY: ${JWT_ACCESS_PUBLIC_KEY:-"-----BEGIN PUBLIC KEY-----\nplaceholder\n-----END PUBLIC KEY-----\n"}
+      IDENTITY_BASE_URL: ${IDENTITY_BASE_URL:-https://identity.vcare.internal}
+      SERVICE_CLIENT_ID: ${SERVICE_CLIENT_ID:-care-service}
+      SERVICE_CLIENT_SECRET: ${SERVICE_CLIENT_SECRET:-dev-service-secret}
+      S3_BUCKET: ${S3_BUCKET:-vcare-care-files}
+      S3_REGION: ${S3_REGION:-us-east-1}
+      COOKIE_SECURE: 'false'
+      CORS_ORIGINS: http://localhost:3000
+    ports:
+      - '3000:3000'
+    # Apply compiled migrations, then start the server.
+    command: >
+      sh -c "node ./node_modules/knex/bin/cli.js --knexfile dist/lib/knex/knexfile.js migrate:latest &&
+             node dist/server.js"
+
+volumes:
+  care_pgdata:
