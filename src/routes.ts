@@ -8,6 +8,8 @@ import {specialtiesRoutes} from './app/specialties/routes';
 import {schedulesRoutes} from './app/schedules/routes';
 import {adminRoutes} from './app/admin/routes';
 import {consultationsRoutes} from './app/consultations/routes';
+import {doctorsDiscoveryRoutes} from './app/doctors-discovery/routes';
+import {consultationRecordRoutes, recordsRoutes} from './app/records/routes';
 
 // Root API router, mounted at /api in app.ts. Module routers are added here
 // as bounded contexts land (doctors, specialties, schedules, consultations,
@@ -24,9 +26,17 @@ routes.use('/admin', adminRoutes);
 // regardless — but the explicit ordering keeps the intent unambiguous.
 routes.use('/doctors/me', schedulesRoutes);
 routes.use('/doctors', doctorsRoutes);
+// Public discovery mounts LAST in the `/doctors` fall-through chain (after `/doctors/me` schedules
+// and `/doctors` onboarding), capturing GET `/`, `/:id/slots`, `/:id`. Its `/:id` must sit after
+// onboarding's exact `/apply` + `/me` routes so those are never swallowed by the `:id` param.
+routes.use('/doctors', doctorsDiscoveryRoutes);
 routes.use('/patients', patientsRoutes);
 routes.use('/help-articles', helpRoutes);
 routes.use('/consultations', consultationsRoutes);
+// records: `/records` sub-tree, plus a `/consultations/:id/record` create router mounted alongside
+// the consultations router (no path collision — consultations has no `/:id/record`).
+routes.use('/records', recordsRoutes);
+routes.use('/consultations', consultationRecordRoutes);
 
 // NOTE: `/internal` is deliberately NOT mounted here. It lives OUTSIDE the `/api` prefix,
 // mounted on the root app in src/app.ts (service-token only, network-isolated; §14).

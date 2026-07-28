@@ -5,7 +5,7 @@ service: care-service
 module: records
 status: approved
 diataxis: reference
-last_verified: 2026-07-28
+last_verified: 2026-07-29
 tags: [module, records, clinical, amendments, attachments, audit, rbac, us5, spec]
 related:
   - brainstorm
@@ -433,8 +433,30 @@ Every response uses the envelope `{ success:false, error:{ code, message, correl
 
 ## 9. As-built
 
-_Empty — not yet implemented. Populate on `/develop` completion (module skeleton per CLAUDE.md §5 +
-the three migrations + tests)._
+Implemented under `src/app/records/` (CLAUDE.md §5 skeleton) + three raw-SQL migrations
+(`20260728004010_create_medical_records`, `…004011_create_medical_record_amendments`,
+`…004012_create_record_attachments`). Unit tests in `tests/unit/records/` (RecordsService +
+RecordsPortAdapter, 28 cases). `npm run typecheck` clean.
+
+**Deferred wiring (reconciler-owned — this module may not edit `lib/di/container.ts` / `src/routes.ts`):**
+- `registerRecords(container)` (`src/app/records/register.ts`) — binds `RECORDS_SERVICE`,
+  `RECORDS_CONTROLLER`, `RECORDS_PORT_ADAPTER`, a `STORAGE_PRESIGNER` instance, and **rebinds**
+  `PATIENT_TOKENS.RecordsPort → RecordsPortAdapter` (replaces the reconciler's "unbound → 501").
+  Must run AFTER `registerConsultations`, `registerDoctors`, and the `AuditService` registration.
+- Routers: mount `recordsRoutes` at `/records` and `consultationRecordRoutes` at `/consultations`
+  (the `POST /:id/record` create). `GET /patients/{id}/records` is already served by the `patients`
+  router; it only needed the `RECORDS_PORT` rebind above.
+
+**Decisions / deviations for review:**
+- **`GET /patients/{id}/records` audit gap.** The `RecordsPort` signature (`{patientId, cursor, limit}`,
+  owned by `patients/types.ts` — outside this module's edit scope) carries no actor, so the read
+  cannot be audited inside `RecordsPortAdapter`. The actor is known at the patients access-check
+  seam (`PatientController → assertRecordAccess`); auditing this one read belongs there (or requires
+  threading `actorUserId` through `RecordsPort`). The other seven record endpoints are fully audited.
+- **`upload-url` audited as `record.attachment.add`** (metadata `{recordId}`, no `attachmentId`) — the
+  audit enums (owned by the `audit` module) expose no dedicated upload-url action.
+- Open questions §8 (403→404 mapping, amendments-as-array, fixed `created_at DESC` keyset) implemented
+  as the spec resolves them; still flagged for a human contract call.
 
 ---
 

@@ -12,6 +12,8 @@ import {registerSpecialties} from '../../app/specialties/register';
 import {registerSchedules} from '../../app/schedules/register';
 import {registerAdmin} from '../../app/admin/register';
 import {registerConsultations} from '../../app/consultations/register';
+import {registerDoctorsDiscovery} from '../../app/doctors-discovery/register';
+import {registerRecords} from '../../app/records/register';
 import {registerInternal} from '../../app/internal/register';
 import {PATIENT_TOKENS} from '../../app/patients/tokens';
 import type {ConsultationRelationshipPort} from '../../app/patients/types';
@@ -72,8 +74,16 @@ container.registerInstance<ConsultationRelationshipPort>(
 // Logger — all registered above.
 registerConsultations(container);
 
-// RECORDS_PORT — intentionally LEFT UNBOUND. PatientController checks `isRegistered(RecordsPort)`
-// and returns 501 RecordsListingNotImplemented for GET /patients/{id}/records until it is bound.
-// TODO(US5): the records module binds PATIENT_TOKENS.RecordsPort; do not bind a stub here.
+// Wave-4: doctors-discovery (public search/detail/slots). DoctorsDiscoveryService injects
+// DOCTORS_SERVICE, SCHEDULES_SERVICE, CONSULTATIONS_SERVICE, SPECIALTIES_TOKENS.SpecialtiesService
+// and IdentityClient — all registered above — so this runs AFTER registerConsultations.
+registerDoctorsDiscovery(container);
+
+// Wave-4: records (US5). MUST run AFTER registerConsultations, registerDoctors, and the
+// AuditService registration (line 28) — RecordsService injects CONSULTATIONS_SERVICE,
+// DOCTORS_SERVICE and TOKENS.AuditService. It binds RECORDS_PORT_ADAPTER and REBINDS patients'
+// RecordsPort → RecordsPortAdapter (last registration wins), replacing the unbound "→ 501" state
+// so GET /patients/{id}/records lists instead of returning RecordsListingNotImplemented.
+registerRecords(container);
 
 export {container};
