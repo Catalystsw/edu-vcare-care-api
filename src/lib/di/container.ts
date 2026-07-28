@@ -8,6 +8,9 @@ import {AuditController} from '../../app/audit/controller/audit.controller';
 import {registerDoctors} from '../../app/doctors/register';
 import {registerPatients} from '../../app/patients/register';
 import {registerHelp} from '../../app/help/register';
+import {registerSpecialties} from '../../app/specialties/register';
+import {registerSchedules} from '../../app/schedules/register';
+import {registerAdmin} from '../../app/admin/register';
 import {PATIENT_TOKENS} from '../../app/patients/tokens';
 import type {ConsultationRelationshipPort} from '../../app/patients/types';
 
@@ -29,6 +32,15 @@ container.registerSingleton<AuditController>(TOKENS.AuditController, AuditContro
 registerDoctors(container);
 registerPatients(container);
 registerHelp(container);
+
+// Wave-2 modules (deferred-wiring). Ordering constraints:
+//  - registerSpecialties: no inter-module DI dependency — any order.
+//  - registerSchedules: injects DoctorsService → MUST run AFTER registerDoctors.
+//  - registerAdmin: injects DoctorsService, AuditService, IdentityClient → MUST run AFTER
+//    registerDoctors and the infrastructure registrations above.
+registerSpecialties(container);
+registerSchedules(container);
+registerAdmin(container);
 
 // ── TEMPORARY cross-module port placeholders ────────────────────────────────────────────────
 // `patients` DECLARES two ports it does not own; the owning modules bind them in a later US.

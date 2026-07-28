@@ -5,7 +5,7 @@ service: care-service
 module: schedules
 status: approved
 diataxis: reference
-last_verified: 2026-07-28
+last_verified: 2026-07-29
 tags: [module, schedules, working-hours, exceptions, consultation-types, spec]
 related:
   - brainstorm
@@ -335,6 +335,20 @@ Shared/bootstrap errors also apply: `ValidationError` (400, `validateBody`), `No
 
 ## 9. As-built
 
-_Empty — not yet implemented. Populate on `/develop` completion (module skeleton per CLAUDE.md §5:
-`entity/ dto/ repository/ service/ controller/ routes.ts enums.ts errors.ts types.ts`, the migration, and
-tests). Mount at `/doctors/me/*` alongside the `doctors` router._
+Implemented under `src/app/schedules/` per CLAUDE.md §5 (entity/ dto/ repository/ service/ controller/
+routes.ts enums.ts errors.ts types.ts tokens.ts register.ts). Migrations:
+`20260728002010_create_working_hours`, `20260728002011_create_schedule_exceptions`,
+`20260728002012_create_consultation_types`.
+
+- **ScheduleService** owns ownership resolution (via `DoctorsService.getProfileByUserId`), the
+  transactional PUT full-replace, and shape/overlap validation; DB CHECK violations (pg 23514) map to
+  the friendly 400s. Consumer reads for the US3 slot half: `getWorkingHours(doctorId)`,
+  `getExceptions(doctorId,{from,to},page?)`, `getConsultationType(doctorId, idOrPublicId)`,
+  `listConsultationTypes(doctorId)`.
+- Times surface as `HH:MM` (repo trims the `HH:MM:SS` pg TIME); dates as `YYYY-MM-DD`.
+- Tests: `tests/unit/schedules/schedule.service.test.ts` (38 unit tests, all §4 rules) +
+  `tests/integration/schedules.integration.test.ts` (real HTTP).
+
+**DEFERRED WIRING** (not done here — this module does not edit `src/routes.ts` or `src/lib/di/*`): the
+central reconciler must call `registerSchedules(container)` AFTER `registerDoctors(container)` and mount
+`schedulesRoutes` at `/doctors/me`.

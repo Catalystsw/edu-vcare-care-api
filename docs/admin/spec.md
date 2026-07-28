@@ -5,7 +5,7 @@ service: care-service
 module: admin
 status: approved
 diataxis: reference
-last_verified: 2026-07-28
+last_verified: 2026-07-29
 tags: [module, admin, verification, suspension, us2, case-1, case-3, identity-client, audit, spec]
 related:
   - brainstorm
@@ -367,9 +367,33 @@ upstream error (§3.5, §4 rule 5). Every response uses `{ success:false, error:
 
 ## 9. As-built
 
-_Empty — not yet implemented. Populate on `/develop` completion (module skeleton per the appendix + CLAUDE.md
-§5: the migration, `src/app/admin/*`, the `DoctorsService` admin-transition methods, the `IdentityClient`
-business methods it consumes, and unit + integration tests)._
+Implemented (US2, `/develop` 2026-07-29). Module skeleton under `src/app/admin/` (owns no table):
+`tokens.ts` (`ADMIN_SERVICE`/`ADMIN_CONTROLLER`), `register.ts` (`registerAdmin`), `routes.ts`
+(`adminRoutes`, 5 routes), `enums.ts`, `errors.ts`, `types.ts`, `service/admin.service.ts`,
+`controller/admin.controller.ts`, and `dto/` (`AdminApplicationsQueryDto`, `AdminReviewDecisionDto`
++ `RejectDecisionDto`, `SuspendRequestDto`, `AdminApplicationListItemDto`). Migration
+`src/migrations/20260728002020_add_admin_indexes.ts` adds the two admin-list composite indexes (§2).
+
+**Consumed committed seams:** `DoctorsService.{getByPublicId, setVerificationStatus (conn-composable),
+listApplications, getMyApplication}` (the last minting signed document URLs for detail + post-transition
+reads); `AuditService.record(entry, conn)`; `IdentityClient.{setUserStatus, hydrateUsers}`.
+
+**Deltas vs. this spec (constrained to `src/app/admin/**`):**
+- Case-2 name hydration lands on an admin-only `AdminApplicationListItemDto.applicantName` (placeholder
+  `"Unknown applicant"` on Identity outage), since the contract `Doctor` schema carries no name (§8 #1).
+- Approve/reject perform the `verification_status` flip + audit + required Identity call only; the
+  per-document approve/reject (§3.3 step 2) is deferred — the committed `DoctorsService` exposes no
+  document-decision method and this build could not extend it.
+- Detail and post-transition application reads reuse `DoctorsService.getMyApplication(userId)` (resolved
+  from the public_id) to surface documents as signed URLs.
+
+**Deferred wiring (a later mount pass, NOT this build):** `registerAdmin(container)` in
+`src/lib/di/container.ts` (after `registerDoctors`) and mount `adminRoutes` at `/admin` in
+`src/routes.ts`. Until then the integration suite and manual CURL are blocked.
+
+**Tests:** `tests/unit/admin/` — `admin.service.test.ts` (business rules §4), `admin-guard.test.ts`
+(admin-only 401/403/200 over all 5 routes), `admin-idempotency.test.ts` (2xx replay + non-2xx not
+cached). 32 unit tests pass; `npx tsc --noEmit` clean. Integration test pending the mount pass.
 
 ---
 
