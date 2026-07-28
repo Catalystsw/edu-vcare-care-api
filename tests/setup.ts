@@ -24,6 +24,20 @@ const {publicKey, privateKey} = generateKeyPairSync('rsa', {
 process.env.JWT_ACCESS_PUBLIC_KEY = publicKey;
 process.env.TEST_JWT_PRIVATE_KEY = privateKey;
 
+// A SECOND throwaway RS256 keypair for SERVICE tokens (the /internal S2S surface). Care
+// VERIFIES incoming service tokens with SERVICE_JWT_PUBLIC_KEY; tests SIGN with the matching
+// private key (exposed as TEST_SERVICE_JWT_PRIVATE_KEY, used by tests/helpers/service-token.ts).
+// Kept distinct from the access keypair so a user (access) token can never satisfy the service
+// guard on signature alone — mirroring Identity's clean key separation (internal spec §6.2).
+// Set the public key UNCONDITIONALLY so it always matches the private key the helper signs with.
+const service = generateKeyPairSync('rsa', {
+  modulusLength: 2048,
+  publicKeyEncoding: {type: 'spki', format: 'pem'},
+  privateKeyEncoding: {type: 'pkcs8', format: 'pem'},
+});
+process.env.SERVICE_JWT_PUBLIC_KEY = service.publicKey;
+process.env.TEST_SERVICE_JWT_PRIVATE_KEY = service.privateKey;
+
 const defaults: Record<string, string> = {
   NODE_ENV: 'test',
   PORT: '3001',

@@ -7,6 +7,7 @@ import {helpRoutes} from './app/help/routes';
 import {specialtiesRoutes} from './app/specialties/routes';
 import {schedulesRoutes} from './app/schedules/routes';
 import {adminRoutes} from './app/admin/routes';
+import {consultationsRoutes} from './app/consultations/routes';
 
 // Root API router, mounted at /api in app.ts. Module routers are added here
 // as bounded contexts land (doctors, specialties, schedules, consultations,
@@ -25,6 +26,7 @@ routes.use('/doctors/me', schedulesRoutes);
 routes.use('/doctors', doctorsRoutes);
 routes.use('/patients', patientsRoutes);
 routes.use('/help-articles', helpRoutes);
+routes.use('/consultations', consultationsRoutes);
 
-// routes.use('/consultations', consultationRouter);
-// routes.use('/internal', internalRouter);   // service-token only (§14)
+// NOTE: `/internal` is deliberately NOT mounted here. It lives OUTSIDE the `/api` prefix,
+// mounted on the root app in src/app.ts (service-token only, network-isolated; §14).

@@ -5,7 +5,7 @@ service: care-service
 module: internal
 status: approved
 diataxis: reference
-last_verified: 2026-07-28
+last_verified: 2026-07-29
 tags: [module, internal, service-token, s2s, cross-service, security, spec]
 related:
   - brainstorm
@@ -281,8 +281,27 @@ rate-limited on Identity's side).
 
 ## 9. As-built
 
-_Empty — not yet implemented. Populate on `/develop` completion: `lib/service-auth/*`
-(`require-service-token.ts`, `types.ts`, `errors.ts`), the `env.ts` addition, and the `internal` module
-skeleton (`app/internal/` — `service.ts`, `controller.ts`, `routes.ts`, `dto/`, `errors.ts`, `types.ts`;
-no entity/repository), mounted outside `/api` in `src/routes.ts`, plus unit tests for §4 rules 1–7 and an
-integration test (user token → 401, service token → 200/404)._
+Implemented (`/develop`, 2026-07-29):
+
+- **Guard** — `lib/service-auth/require-service-token.ts` (`requireServiceToken`), `lib/service-auth/types.ts`
+  (`ServiceTokenClaims`, `ServiceCaller`, Express `Request.serviceCaller` augmentation), `lib/service-auth/errors.ts`
+  (`InvalidServiceTokenError` = `AppError('InvalidServiceToken', 401)`). RS256-only verify against
+  `env.serviceJwt.publicKey`; requires `type:'service'` (rejects user tokens); reads only the
+  `Authorization: Bearer` header (never the cookie); never logs the token.
+- **Env** — `SERVICE_JWT_PUBLIC_KEY` added to `lib/config/env.ts` (zod `z.string().min(1)`, no default,
+  `\n`-normalized) → `env.serviceJwt.publicKey`. Assumes a **separate** service key (open-question #1).
+- **Module** — `app/internal/` : `dto/internal-doctor-summary.response.dto.ts`
+  (`InternalDoctorSummaryResponseDto.from(profile, specialtyNames)` — exactly the contract key-set),
+  `service/internal.service.ts` (`InternalService` composing `DoctorsService.getProfileByUserId` +
+  `SpecialtiesService.listByDoctorId`), `controller/internal.controller.ts`, `routes.ts`
+  (`GET /doctors/:userId/summary` behind `requireServiceToken`, lazy DI resolve), `types.ts`
+  (`DoctorSummaryView`), `tokens.ts` (`INTERNAL_TOKENS`), `register.ts` (`registerInternal`). **No** migration,
+  entity, or repository (reads through services only).
+- **Scope gating** — `type:'service'` enforced; the required-scope VALUE is captured for audit but not
+  hard-gated pending Identity's contract (open-question #2), see `require-service-token.ts` step 4.
+- **Tests** — `tests/unit/internal/{require-service-token,internal.service,internal.controller}.test.ts`
+  (20 tests, green; §4 rules 1–7) + `tests/integration/internal.integration.test.ts` (user token → 401,
+  service token → 200/404). Test infra: throwaway service keypair in `tests/setup.ts` + `tests/helpers/service-token.ts`.
+
+**Pending (owned by the central reconciler, not this module):** mount `internalRoutes` at `/internal`
+**outside** `/api` in `src/routes.ts`; then manual-QA CURL smoke.

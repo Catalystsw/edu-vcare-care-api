@@ -20,6 +20,13 @@ const schema = z.object({
   // Stored as a single-line PEM with `\n` escapes; normalized below.
   JWT_ACCESS_PUBLIC_KEY: z.string().min(1),
 
+  // Identity's SERVICE-token RS256 PUBLIC key — used by `requireServiceToken`
+  // (lib/service-auth) to verify incoming /internal/* callers. Kept SEPARATE from
+  // JWT_ACCESS_PUBLIC_KEY for clean key separation between token audiences (internal
+  // module spec §6.2 / open-question #1). Single-line PEM with `\n` escapes; normalized
+  // below. Secret, NO default — a missing key must fail loudly at boot (CLAUDE.md §8).
+  SERVICE_JWT_PUBLIC_KEY: z.string().min(1),
+
   // Cross-service (Identity) — service-to-service client credentials.
   IDENTITY_BASE_URL: z.string().url(),
   SERVICE_CLIENT_ID: z.string().min(1),
@@ -61,6 +68,11 @@ export const env = {
   jwt: {
     // Restore real newlines so `jsonwebtoken` accepts the PEM.
     accessPublicKey: parsed.JWT_ACCESS_PUBLIC_KEY.replace(/\\n/g, '\n'),
+  },
+  serviceJwt: {
+    // Identity's service-token verification key (internal module). Newlines restored
+    // like accessPublicKey so `jsonwebtoken` accepts the PEM.
+    publicKey: parsed.SERVICE_JWT_PUBLIC_KEY.replace(/\\n/g, '\n'),
   },
   identity: {
     baseUrl: parsed.IDENTITY_BASE_URL,
