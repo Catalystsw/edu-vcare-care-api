@@ -44,8 +44,16 @@ Respect the chosen mode for all pauses below.
 - Keep `docs/<module>/tasks.md` truthful throughout; it is the running record.
 - Never skip the testing policy or security rules to make a phase pass.
 
+### GitHub project management + PR (binding — both services use this)
+GitHub Issues are the project-management surface; every feature is tracked and shipped on its own branch via a PR. Prefer a **GitHub MCP** server if one is connected; otherwise use the **`gh` CLI**. Repos: Care = `Catalystsw/edu-vcare-care-api`, Identity = `Catalystsw/edu-vcare-identity-api`, hub = `Catalystsw/edu-vcare-hub`.
+- **At kickoff** — ensure a tracking **Issue** exists: one **epic issue per user story** with a checklist of its modules, and/or one issue per module (`gh issue create --repo <repo> --title "<US/module>" --body "<scope + acceptance>"`). Record the issue number in the module's `tasks.md`.
+- **Branch per unit of work** — never commit the feature to the default branch. `feat/<user-story-or-module>`; if on the default branch, branch first.
+- **Commits** reference the issue (Conventional Commits, e.g. `feat(consultations): booking (#12)`); end commit messages with the `Co-Authored-By` trailer.
+- **At finish** — open a **PR** for the branch (`gh pr create --repo <repo> --base main --head <branch> --title ... --body "Closes #<epic>, #<module-issues> …"`) so merging auto-closes the issues; the PR body follows the platform PR template and ends with the Generated-with trailer. For a **cross-service** feature (Care ↔ Identity), open the provider PR first and link it in the consumer's issue/PR.
+- Prereqs to verify before pushing: the local repo has a remote pointing at the right `Catalystsw/*` repo, and the authenticated GitHub account has push access to that org — surface a blocker rather than guessing.
+
 ### Finish
-Summarize the whole run: what was built, test results, review outcome (clean / escalated), docs updated, and any decisions still owed by the user.
+Summarize the whole run: what was built, test results, review outcome (clean / escalated), docs updated, the **issue(s) opened/closed and the PR URL**, and any decisions still owed by the user.
 
 ---
 ### Advanced doc structure (this repo)
