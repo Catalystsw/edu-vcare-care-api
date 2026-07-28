@@ -6,4 +6,7 @@ export const TOKENS = {
   CacheProvider: Symbol.for('CacheProvider'),
   IdentityClient: Symbol.for('IdentityClient'),
   // Module services + controllers are registered here as modules are added.
+  // audit
+  AuditService: Symbol.for('AuditService'),
+  AuditController: Symbol.for('AuditController'),
 } as const;

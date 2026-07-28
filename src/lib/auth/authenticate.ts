@@ -18,13 +18,16 @@ export function authenticate(req: Request, _res: Response, next: NextFunction): 
       algorithms: ['RS256'],
     }) as AccessTokenClaims;
 
-    const userId = claims.sub ?? claims.userId;
-    if (!userId || !claims.role || !claims.status) {
+    // Identity signs sub=String(id) and user_id=<numeric internal id> (decision #1).
+    // Care keys doctor_profiles.user_id and the /internal surface on that numeric id.
+    const rawId = claims.sub ?? (claims.user_id != null ? String(claims.user_id) : undefined);
+    const userId = Number(rawId);
+    if (!rawId || !Number.isInteger(userId) || userId <= 0 || !claims.role || !claims.status) {
       return next(InvalidTokenError);
     }
 
     req.user = {
-      userId: String(userId),
+      userId,
       role: String(claims.role),
       status: String(claims.status),
     };

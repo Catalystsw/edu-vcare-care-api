@@ -1,0 +1,27 @@
+// Audit vocabulary (CLAUDE.md §5.8). String enum values are persisted verbatim to
+// `audit_logs.action VARCHAR(80)` / `entity_type VARCHAR(60)`. Append-only: consumer
+// stories (US2 admin, US5 records) extend these lists; existing values never change.
+
+// Dotted verbs describing WHAT happened. Persisted to `action`.
+export enum AuditAction {
+  RecordRead = 'record.read',
+  RecordCreate = 'record.create',
+  RecordAmend = 'record.amend',
+  RecordUpdate = 'record.update',
+  RecordAttachmentAdd = 'record.attachment.add',
+  RecordAttachmentRemove = 'record.attachment.remove',
+  DoctorApprove = 'doctor.approve',
+  DoctorReject = 'doctor.reject',
+  DoctorSuspend = 'doctor.suspend',
+}
+
+// The kind of resource an entry is about. Persisted to `entity_type`.
+export enum AuditEntityType {
+  MedicalRecord = 'medical_record',
+  RecordAttachment = 'record_attachment',
+  Consultation = 'consultation',
+  DoctorProfile = 'doctor_profile',
+  PatientProfile = 'patient_profile',
+  Specialty = 'specialty',
+  HelpArticle = 'help_article',
+}

@@ -994,7 +994,7 @@ paths:
           description: Amendment history (newest first).
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/MedicalRecordResponse' }
+              schema: { $ref: '#/components/schemas/MedicalRecordAmendmentListResponse' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
@@ -1787,6 +1787,31 @@ components:
       properties:
         success: { type: boolean, enum: [true] }
         data: { $ref: '#/components/schemas/MedicalRecord' }
+    MedicalRecordAmendment:
+      description: >
+        An append-only correction to a frozen record (>=24h, ADR 0004). Carries only the clinical
+        fields that changed, plus who amended it and why. Visible only to the record's patient and
+        the assigned doctor; never to admins or internal paths.
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        amendedBy: { type: integer, format: int64, description: Identity user_id of the assigned doctor }
+        amendmentReason: { type: string, maxLength: 500 }
+        chiefComplaint: { type: [string, 'null'] }
+        examinationNotes: { type: [string, 'null'] }
+        diagnosisText: { type: [string, 'null'] }
+        diagnosisCode: { type: [string, 'null'], description: ICD-10 }
+        treatmentPlan: { type: [string, 'null'] }
+        followUpInDays: { type: [integer, 'null'], minimum: 0 }
+        createdAt: { type: string, format: date-time }
+    MedicalRecordAmendmentListResponse:
+      description: A record's amendment history, newest first (bounded per record; not cursor-paginated).
+      type: object
+      properties:
+        success: { type: boolean, enum: [true] }
+        data:
+          type: array
+          items: { $ref: '#/components/schemas/MedicalRecordAmendment' }
     MedicalRecordListResponse:
       type: object
       properties:
