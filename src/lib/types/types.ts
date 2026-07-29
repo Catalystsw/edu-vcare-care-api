@@ -20,8 +20,10 @@ export interface PaginationMeta {
 }
 
 // Authenticated principal derived from the verified user JWT (see auth/authenticate.ts).
+// `userId` is Identity's numeric internal id (Care keys doctor_profiles.user_id and the
+// /internal surface on it) — resolved server-side, never from client input.
 export interface AuthUser {
-  userId: string;
+  userId: number;
   role: string;
   status: string;
 }

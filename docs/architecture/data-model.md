@@ -4,7 +4,7 @@ owner: care-team
 service: care-service
 status: stable
 diataxis: reference
-last_verified: 2026-07-23
+last_verified: 2026-07-29
 tags: [architecture, data-model, database, reference]
 related: [scheduling-and-slots, consultations-lifecycle, medical-records]
 ---
@@ -48,9 +48,21 @@ One per Identity user who is (or is applying to be) a doctor.
 | `deleted_at` | `TIMESTAMPTZ NULL` | soft-delete |
 
 Indexes: `uq_doctor_profiles_user_id` (partial, `WHERE deleted_at IS NULL`) — one active profile per
-user; `idx_doctor_profiles_public_id`; `idx_doctor_profiles_verification_status` — eligibility filter
-on the search hot path; a GIN index on `languages` for language filtering. Eligibility for search =
+user; `uq_doctor_profiles_public_id`; `idx_doctor_profiles_verification_status` (partial,
+`WHERE deleted_at IS NULL`) — eligibility gate on the search hot path; `idx_doctor_profiles_languages_gin`
+(GIN on `languages`) for language filtering. Eligibility for search =
 `verification_status = 'verified' AND is_accepting_patients = true AND deleted_at IS NULL`.
+
+**Discovery keyset indexes** (added by `20260728004000_add_discovery_indexes`, all partial on the
+eligibility predicate above) make each allow-listed `GET /doctors` sort index-backed:
+`idx_doctor_profiles_discovery_created_at` `(created_at, id)` (default),
+`idx_doctor_profiles_discovery_consultation_fee` `(consultation_fee, id)` (also serves `minFee`/`maxFee`
+range narrowing), `idx_doctor_profiles_discovery_years_experience` `(years_experience, id)`.
+
+**Admin desk indexes** (added by `20260728002020_add_admin_indexes`, both partial `WHERE deleted_at IS NULL`)
+serve the `GET /admin/applications` filter-plus-keyset path: `idx_doctor_profiles_status_created_id`
+`(verification_status, created_at DESC, id DESC)` (with `?status=`) and `idx_doctor_profiles_created_id`
+`(created_at DESC, id DESC)` (unfiltered).
 
 ### `verification_documents`
 Uploaded credentials awaiting admin review.
@@ -83,7 +95,9 @@ Global catalog.
 | `description` | `TEXT NULL` | |
 | `created_at` / `updated_at` | `TIMESTAMPTZ NOT NULL DEFAULT now()` | |
 
-Index: `uq_specialties_slug`.
+Indexes: `uq_specialties_slug` (slug uniqueness + `slug → id` resolution for discovery);
+`uq_specialties_public_id` (`PATCH /specialties/{id}` resolves by public_id); `idx_specialties_created_at`
+(default list order + keyset cursor); `idx_specialties_name` (allow-listed `sortBy=name` browse).
 
 ### `doctor_specialties`
 Join: which specialties a doctor holds.
@@ -112,6 +126,7 @@ Recurring weekly availability, in the doctor's timezone.
 | Column | Type | Notes |
 |---|---|---|
 | `id` | `BIGSERIAL` PK | |
+| `public_id` | `UUID NOT NULL DEFAULT gen_random_uuid()` | external id (`WorkingHour.id` is surfaced as this) |
 | `doctor_id` | `BIGINT NOT NULL` | FK → `doctor_profiles(id)` |
 | `weekday` | `SMALLINT NOT NULL CHECK (weekday BETWEEN 0 AND 6)` | 0 = Sunday |
 | `start_time` | `TIME NOT NULL` | wall-clock in doctor's tz |
@@ -119,7 +134,7 @@ Recurring weekly availability, in the doctor's timezone.
 | `created_at` / `updated_at` | `TIMESTAMPTZ NOT NULL DEFAULT now()` | |
 
 FK: `fk_working_hours_doctor_id` + `idx_working_hours_doctor_id_weekday` (composite, supports
-"this doctor's hours for weekday N").
+"this doctor's hours for weekday N"). `uq_working_hours_public_id` — external-id uniqueness.
 
 ### `schedule_exceptions`
 Overrides for specific dates (days off or custom hours).
@@ -127,6 +142,7 @@ Overrides for specific dates (days off or custom hours).
 | Column | Type | Notes |
 |---|---|---|
 | `id` | `BIGSERIAL` PK | |
+| `public_id` | `UUID NOT NULL DEFAULT gen_random_uuid()` | external id (`DELETE /exceptions/{id}` resolves by this) |
 | `doctor_id` | `BIGINT NOT NULL` | FK → `doctor_profiles(id)` |
 | `date` | `DATE NOT NULL` | in the doctor's tz |
 | `type` | `VARCHAR(16) NOT NULL CHECK (type IN ('day_off','custom_hours'))` | |
@@ -136,12 +152,14 @@ Overrides for specific dates (days off or custom hours).
 | `created_at` | `TIMESTAMPTZ NOT NULL DEFAULT now()` | |
 
 FK: `fk_schedule_exceptions_doctor_id` + `idx_schedule_exceptions_doctor_id_date` (composite,
-supports the availability window read for a date range).
+supports the availability window read for a date range). `uq_schedule_exceptions_public_id` —
+external-id uniqueness.
 
 Table CHECK `chk_schedule_exceptions_shape` makes the `type` self-consistent (a `custom_hours` row
-must carry both times; a `day_off` row must carry neither) — the column-level CHECK alone cannot:
+must carry both times **and** be time-ordered; a `day_off` row must carry neither) — the column-level
+CHECK alone cannot:
 ```sql
-CHECK ( (type = 'custom_hours' AND start_time IS NOT NULL AND end_time IS NOT NULL)
+CHECK ( (type = 'custom_hours' AND start_time IS NOT NULL AND end_time IS NOT NULL AND end_time > start_time)
      OR (type = 'day_off'      AND start_time IS NULL     AND end_time IS NULL) )
 ```
 
@@ -157,8 +175,11 @@ Named offerings; **duration and price live here, not globally.**
 | `duration_minutes` | `INT NOT NULL CHECK (duration_minutes > 0)` | the slice size for slot computation |
 | `price` | `INT NOT NULL CHECK (price >= 0)` | **minor units** (currency from the profile) |
 | `created_at` / `updated_at` | `TIMESTAMPTZ NOT NULL DEFAULT now()` | |
+| `deleted_at` | `TIMESTAMPTZ NULL` | soft-delete — retires a type without breaking `consultations.type_id` (Phase-1 exposes no DELETE, so nothing sets it yet) |
 
-FK: `fk_consultation_types_doctor_id` + `idx_consultation_types_doctor_id`.
+FK: `fk_consultation_types_doctor_id` + `idx_consultation_types_doctor_id` (**partial**,
+`WHERE deleted_at IS NULL` — retired types drop out of the owner-list / booking hot path);
+`uq_consultation_types_public_id` — external-id uniqueness.
 
 ---
 
@@ -207,11 +228,15 @@ The booking. **This table carries the overlap invariant.**
 | `cancelled_by` | `BIGINT NULL` | Identity user_id who cancelled |
 | `created_at` / `updated_at` | `TIMESTAMPTZ NOT NULL DEFAULT now()` | |
 
-FKs: `fk_consultations_doctor_id` (+ `idx_consultations_doctor_id`),
+FKs: `fk_consultations_doctor_id` (+ `idx_consultations_doctor_id_starts_at`, covering),
 `fk_consultations_patient_id` (+ `idx_consultations_patient_id`),
 `fk_consultations_type_id` (+ `idx_consultations_type_id`).
-Query index: `idx_consultations_doctor_id_starts_at` (equality then range) — the availability read
-("this doctor's bookings in `[from, to)`") and the doctor calendar.
+`uq_consultations_public_id` — external-id uniqueness (`GET /consultations/{id}` + every PATCH by public id).
+Query indexes: `idx_consultations_doctor_id_starts_at` `(doctor_id, starts_at)` (equality then range) —
+the availability read ("this doctor's active bookings in `[from, to)`"), the `/calendar` date-range, and
+the `/waiting-room` filter; `idx_consultations_doctor_id_patient_id` `(doctor_id, patient_id)` — the
+care-relationship probe (`ConsultationRelationshipPort.hasRelationship`: does this doctor have a
+consultation with this patient) backing patient-record cross-owner access checks.
 
 **Overlap exclusion constraint (the core safety invariant).** Requires the `btree_gist` extension:
 
@@ -312,9 +337,13 @@ FK: `fk_record_attachments_record_id` + `idx_record_attachments_record_id`.
 | `audience` | `VARCHAR(16) NOT NULL CHECK (audience IN ('patient','doctor'))` | |
 | `is_published` | `BOOLEAN NOT NULL` | unpublished visible to admins/authors only |
 | `created_at` / `updated_at` | `TIMESTAMPTZ NOT NULL DEFAULT now()` | |
+| `deleted_at` | `TIMESTAMPTZ NULL` | soft-delete — `DELETE` sets it; the row is dropped from every read path (no hard delete exposed) |
 
-Indexes: `idx_help_articles_public_id`; `idx_help_articles_audience_category` (public list filter,
-scoped to `is_published = true`).
+Indexes: `uq_help_articles_public_id` (partial, `WHERE deleted_at IS NULL` — a soft-deleted id never
+blocks a new one); `idx_help_articles_audience_category` `(audience, category)`, `idx_help_articles_created_at`
+(default order + keyset cursor), and `idx_help_articles_title` (`sortBy=title` browse) — **all three
+partial** `WHERE is_published = true AND deleted_at IS NULL`, scoped to the published/live set the public
+list can ever see.
 
 ### `audit_logs`
 Append-only. Every clinical-record access and every privileged action lands here.
@@ -329,8 +358,9 @@ Append-only. Every clinical-record access and every privileged action lands here
 | `metadata` | `JSONB NOT NULL DEFAULT '{}'::jsonb` | **no clinical content / PII** — ids and context only |
 | `created_at` | `TIMESTAMPTZ NOT NULL DEFAULT now()` | |
 
-Indexes: `idx_audit_logs_entity_type_entity_id` (audit trail for a resource);
-`idx_audit_logs_actor_user_id`; `idx_audit_logs_created_at` (time-ordered admin read).
+Indexes: `idx_audit_logs_entity_type_entity_id` `(entity_type, entity_id)` (audit trail for a resource);
+`idx_audit_logs_actor_user_id` (everything one actor did); `idx_audit_logs_created_at` `(created_at DESC)`
+(time-ordered admin read + default `created_at DESC, id DESC` keyset cursor).
 
 ---
 

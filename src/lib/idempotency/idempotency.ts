@@ -29,18 +29,25 @@ export function idempotency(options: IdempotencyOptions = {}) {
 
     try {
       const cache = container.resolve<ICacheProvider>(TOKENS.CacheProvider);
-      const key = `idempotency:${req.method}:${req.originalUrl}:${idempotencyKey}`;
+      // Scope the key to the authenticated principal so a caller cannot replay another
+      // user's cached response by reusing their Idempotency-Key (runs after `authenticate`).
+      const principal = _res.req.user?.userId ?? 'anon';
+      const key = `idempotency:${principal}:${req.method}:${req.originalUrl}:${idempotencyKey}`;
 
       const cached = await cache.get(key);
       if (cached) {
-        _res.status(200).json(JSON.parse(cached));
+        const {statusCode, body} = JSON.parse(cached) as {statusCode: number; body: unknown};
+        _res.status(statusCode).json(body);
         return;
       }
 
-      // Capture the eventual response body and cache it on the way out.
+      // Capture the eventual response and cache it on the way out — but ONLY successful
+      // (2xx) responses, so 4xx/5xx stay retriable and never replay as a false success.
       const originalJson = _res.json.bind(_res);
       _res.json = ((body: unknown) => {
-        void cache.set(key, JSON.stringify(body), TTL_SECONDS);
+        if (_res.statusCode >= 200 && _res.statusCode < 300) {
+          void cache.set(key, JSON.stringify({statusCode: _res.statusCode, body}), TTL_SECONDS);
+        }
         return originalJson(body);
       }) as Response['json'];
 

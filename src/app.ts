@@ -4,6 +4,7 @@ import cors from 'cors';
 import helmet from 'helmet';
 import {env} from './lib/config/env';
 import {routes} from './routes';
+import {internalRoutes} from './app/internal/routes';
 import {correlationId} from './lib/correlation/correlationId';
 import {errorHandler} from './lib/error/errorHandler';
 
@@ -22,6 +23,10 @@ export function createApp() {
   app.use(correlationId);
 
   app.use('/api', routes);
+
+  // Care's ONLY S2S surface — mounted OUTSIDE `/api` (§14): network-isolated, service-token only,
+  // never reachable from the public internet. Each route enforces `requireServiceToken`.
+  app.use('/internal', internalRoutes);
 
   // Terminal error middleware — must be registered after all routes.
   app.use(errorHandler);

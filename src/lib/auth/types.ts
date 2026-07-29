@@ -1,11 +1,12 @@
 import type {JwtPayload} from 'jsonwebtoken';
 
-// Claims Care reads from Identity's RS256 access token. `sub` (or `userId`)
-// is the public uuid; `role` and `status` drive local authorization so Care
+// Claims Care reads from Identity's RS256 access token. Identity signs
+// `sub` = String(internal id) and `user_id` = <numeric internal id> (Identity
+// decision #1 — NOT a uuid); `role`/`status` drive local authorization so Care
 // never calls Identity per request (CLAUDE.md §14).
 export interface AccessTokenClaims extends JwtPayload {
   sub?: string;
-  userId?: string;
+  user_id?: number;
   role?: string;
   status?: string;
 }
