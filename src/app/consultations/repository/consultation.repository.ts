@@ -223,6 +223,24 @@ export async function findActiveForDoctor(
   return rows.map(toEntity);
 }
 
+// The doctor's FUTURE active bookings (starts_at >= from, active states) — the admin-suspension
+// follow-up seam (spec §13.7; getFutureActiveForDoctor). Index-backed by
+// idx_consultations_doctor_id_starts_at. Ordered starts_at asc; no pagination (a bounded review
+// list an admin acts on). Includes joins for symmetry / public-id surfacing.
+export async function findFutureActiveForDoctor(
+  doctorId: number,
+  from: Date,
+  conn: Knex = db,
+): Promise<Consultation[]> {
+  const rows = (await base(conn)
+    .select(READ_COLUMNS)
+    .where('c.doctor_id', doctorId)
+    .whereIn('c.status', ACTIVE_STATUSES as unknown as string[])
+    .where('c.starts_at', '>=', from)
+    .orderBy('c.starts_at', 'asc')) as ConsultationRow[];
+  return rows.map(toEntity);
+}
+
 // Cursor-paginated participant list (spec §3.2). Scoped to the caller's doctor_id OR patient_id,
 // optional status filter; keyset over (sortBy, id) with the requested order.
 export async function listForParticipant(

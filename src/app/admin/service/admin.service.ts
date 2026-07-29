@@ -6,6 +6,8 @@ import type {Logger} from '../../../lib/logger/logger';
 import type {IdentityClient} from '../../../lib/identity-client/identity-client';
 import type {AuditService} from '../../audit/service/audit.service';
 import {AuditAction, AuditEntityType} from '../../audit/enums';
+import type {ConsultationsService} from '../../consultations/service/consultation.service';
+import {CONSULTATIONS_SERVICE} from '../../consultations/tokens';
 import type {DoctorsService} from '../../doctors/service/doctors.service';
 import {DOCTORS_SERVICE} from '../../doctors/tokens';
 import {VerificationStatus} from '../../doctors/enums';
@@ -39,6 +41,7 @@ export class AdminService {
     @inject(TOKENS.AuditService) private readonly audit: AuditService,
     @inject(TOKENS.IdentityClient) private readonly identity: IdentityClient,
     @inject(TOKENS.Logger) private readonly logger: Logger,
+    @inject(CONSULTATIONS_SERVICE) private readonly consultations: ConsultationsService,
   ) {}
 
   // GET /admin/applications — cursor-paginated list, filtered by verification_status. Applicant
@@ -134,9 +137,33 @@ export class AdminService {
       throw err;
     }
 
-    // 2. Future consultations are flagged for admin follow-up, never auto-cancelled (spec §4
-    //    rule 7). The consultations table ships in US4 — this is a documented forward hook.
-    // TODO(US4): flag the suspended doctor's future consultations for the admin cancel path.
+    // 2. Flag the suspended doctor's FUTURE active consultations for admin follow-up (spec §4
+    //    rule 7; CLAUDE.md §13.7). We ONLY record the count + ids in the audit trail so an admin
+    //    can act — Care NEVER auto-cancels a patient's appointment. Best-effort and post-commit:
+    //    the suspension is already durable, so a failure here must neither undo it nor block the
+    //    required Identity call — it degrades to an alert, exactly like the Identity path below.
+    try {
+      const future = await this.consultations.getFutureActiveForDoctor(profile.id);
+      if (future.length > 0) {
+        await this.audit.record({
+          actorUserId: adminUserId,
+          action: AuditAction.DoctorSuspendConsultationsFlagged,
+          entityType: AuditEntityType.DoctorProfile,
+          entityId: profile.id,
+          // ids/count only — never patient PII or clinical content (CLAUDE.md §8, spec §6). The
+          // ids are joined into a scalar string (AuditMetadata forbids nested/array values).
+          metadata: {
+            consultationCount: future.length,
+            consultationIds: future.map((c) => c.id).join(','),
+          },
+        });
+      }
+    } catch (flagErr) {
+      this.logger.error(
+        'Suspended doctor future-consultation flagging failed — suspension stands; follow-up not recorded',
+        {doctorPublicId: publicId, userId: profile.userId, correlationId, error: errMessage(flagErr)},
+      );
+    }
 
     // 3. Drive Identity (Case 3, must-not-degrade). Never roll back, never swallow.
     try {

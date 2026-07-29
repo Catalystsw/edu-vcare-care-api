@@ -445,7 +445,18 @@ calling an assigned-doctor-only action, or a caller with no doctor profile hitti
 
 ## 9. As-built
 
-_Empty — not yet implemented. Populate on `/develop` completion (module skeleton per CLAUDE.md §5:
-`entity/ dto/ repository/ service/ controller/ routes.ts enums.ts errors.ts types.ts`, the
-`consultations` migration incl. the exclusion constraint, and unit + integration tests for every §4 rule
-and the booking/lifecycle flows)._
+**Implemented and mounted** (`src/routes.ts` mounts `consultationsRoutes` at `/consultations`; the
+records module adds `POST /consultations/:id/record`). Full module skeleton under `src/app/consultations/`
+(entity, DTOs, repository, service, controller, routes, enums, errors, types, config, `schedule-window.ts`,
+and the `ConsultationRelationshipAdapter`). Migration `20260728003000_create_consultations.ts` ships the
+snapshot columns, `status` CHECK, the `(doctor_id, starts_at)` + `(doctor_id, patient_id)` indexes, and
+the `btree_gist` `excl_consultations_no_overlap` exclusion constraint (the sole non-overlap arbiter; 23P01→409).
+- **Booking** is one transaction: eligibility + verified-email + working-hours-in-doctor-tz + no-past/60-day
+  guards, snapshot of duration/price/currency/patient_tz, strict-idempotent; overlap → 409, rule → 422.
+- **Lifecycle** join/start/complete + reschedule/cancel (policy window; admins unrestricted) + meeting-link
+  (session-window gated); `no-show` restricted to `booked|waiting`; terminal states immutable.
+- Exposed seams: `getBookedForDoctor` (discovery slots), `getForRecordAccess` (records), and
+  `getFutureActiveForDoctor` (admin suspension follow-up, §13.7).
+- **Tests:** 49 unit cases green (every §4 rule). Integration (`tests/integration/consultations.integration.test.ts`)
+  — booking/overlap-409/lifecycle against real Postgres — is tracked in `tasks.md` as a near-term follow-up
+  (it requires the live pg/redis stack; unit coverage plus the DB-enforced exclusion constraint hold today).

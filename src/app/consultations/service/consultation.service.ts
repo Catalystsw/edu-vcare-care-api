@@ -383,6 +383,13 @@ export class ConsultationsService {
     return repo.findActiveForDoctor(doctorId, window, conn ?? db);
   }
 
+  // The doctor's FUTURE active consultations (starts_at >= now, active states) — the admin
+  // suspension follow-up seam (spec §13.7). Admin reads this after suspending a doctor to FLAG
+  // (never auto-cancel) the appointments needing manual review. Read-only; composes into `conn`.
+  async getFutureActiveForDoctor(doctorId: number, conn?: Knex): Promise<Consultation[]> {
+    return repo.findFutureActiveForDoctor(doctorId, new Date(), conn ?? db);
+  }
+
   // Address-by-public-id read (nullable) — used by discovery and any consumer holding a UUID.
   async getById(publicId: string, conn?: Knex): Promise<Consultation | null> {
     return repo.findByPublicId(publicId, conn ?? db);

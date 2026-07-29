@@ -8,6 +8,8 @@ import {DoctorProfile} from '../../../src/app/doctors/entity/doctor-profile.enti
 import {VerificationStatus} from '../../../src/app/doctors/enums';
 import type {DoctorApplication} from '../../../src/app/doctors/types';
 import type {DoctorsService} from '../../../src/app/doctors/service/doctors.service';
+import type {ConsultationsService} from '../../../src/app/consultations/service/consultation.service';
+import type {Consultation} from '../../../src/app/consultations/entity/consultation.entity';
 import type {AuditService} from '../../../src/app/audit/service/audit.service';
 import type {IdentityClient} from '../../../src/lib/identity-client/identity-client';
 import type {IdentityUser} from '../../../src/lib/identity-client/types';
@@ -74,6 +76,12 @@ type Doctors = jest.Mocked<
 >;
 type Audit = jest.Mocked<Pick<AuditService, 'record'>>;
 type Identity = jest.Mocked<Pick<IdentityClient, 'setUserStatus' | 'hydrateUsers'>>;
+type Consultations = jest.Mocked<Pick<ConsultationsService, 'getFutureActiveForDoctor'>>;
+
+// A minimal Consultation stand-in — the flag path only reads `id` (never clinical fields).
+function futureConsultation(id: number): Consultation {
+  return {id} as Consultation;
+}
 
 function makeService() {
   const doctors: Doctors = {
@@ -87,14 +95,16 @@ function makeService() {
     setUserStatus: jest.fn().mockResolvedValue(undefined),
     hydrateUsers: jest.fn().mockResolvedValue(new Map()),
   };
+  const consultations: Consultations = {getFutureActiveForDoctor: jest.fn().mockResolvedValue([])};
   const logger = makeLogger();
   const service = new AdminService(
     doctors as unknown as DoctorsService,
     audit as unknown as AuditService,
     identity as unknown as IdentityClient,
     logger,
+    consultations as unknown as ConsultationsService,
   );
-  return {service, doctors, audit, identity, logger};
+  return {service, doctors, audit, identity, logger, consultations};
 }
 
 const ADMIN_ID = 1;
@@ -267,6 +277,75 @@ describe('AdminService.suspend — Case 3, must-not-degrade (rules 5, 6, 7, 8)',
     doctors.getByPublicId.mockResolvedValueOnce(null);
     await expect(service.suspend('missing', ADMIN_ID, 'reason')).rejects.toBe(ApplicationNotFoundError);
     expect(dbTransaction).not.toHaveBeenCalled();
+  });
+
+  // §13.7 — after the local suspension commits, the doctor's FUTURE active consultations are
+  // FLAGGED (count + ids) in the audit trail for admin follow-up. Care NEVER auto-cancels.
+  it('flags the doctor\'s future active consultations for admin follow-up (never auto-cancels)', async () => {
+    const {service, doctors, audit, consultations} = makeService();
+    const trx = makeTrx();
+    dbTransaction.mockResolvedValueOnce(trx);
+    doctors.getByPublicId
+      .mockResolvedValueOnce(profile()) // id: 10
+      .mockResolvedValueOnce(profile({verificationStatus: VerificationStatus.Suspended}));
+    consultations.getFutureActiveForDoctor.mockResolvedValueOnce([
+      futureConsultation(101),
+      futureConsultation(202),
+    ]);
+
+    await service.suspend('doc-public-10', ADMIN_ID, 'policy violation', CID);
+
+    // Queried the just-suspended doctor's profile id (never client input).
+    expect(consultations.getFutureActiveForDoctor).toHaveBeenCalledWith(10);
+    // A SECOND, autonomous (no-trx) audit row captures the follow-up — ids/count only, never PII.
+    expect(audit.record).toHaveBeenCalledWith(
+      expect.objectContaining({
+        actorUserId: ADMIN_ID,
+        action: 'doctor.suspend.consultations_flagged',
+        entityType: 'doctor_profile',
+        entityId: 10,
+        metadata: {consultationCount: 2, consultationIds: '101,202'},
+      }),
+    );
+    // The suspend audit + the flag audit — and NOTHING that mutates the consultations.
+    expect(audit.record).toHaveBeenCalledTimes(2);
+    expect(doctors.setVerificationStatus).toHaveBeenCalledTimes(1); // no auto-cancel writes (rule 7)
+  });
+
+  it('writes NO flag entry when the suspended doctor has no future consultations', async () => {
+    const {service, doctors, audit, consultations} = makeService();
+    const trx = makeTrx();
+    dbTransaction.mockResolvedValueOnce(trx);
+    doctors.getByPublicId
+      .mockResolvedValueOnce(profile())
+      .mockResolvedValueOnce(profile({verificationStatus: VerificationStatus.Suspended}));
+    consultations.getFutureActiveForDoctor.mockResolvedValueOnce([]);
+
+    await service.suspend('doc-public-10', ADMIN_ID, 'reason', CID);
+
+    expect(audit.record).toHaveBeenCalledTimes(1); // only the suspend audit
+    expect(audit.record).not.toHaveBeenCalledWith(
+      expect.objectContaining({action: 'doctor.suspend.consultations_flagged'}),
+      expect.anything(),
+    );
+  });
+
+  it('a flagging failure is non-fatal: suspension stands, Identity still driven, still 200', async () => {
+    const {service, doctors, identity, consultations, logger} = makeService();
+    const trx = makeTrx();
+    dbTransaction.mockResolvedValueOnce(trx);
+    doctors.getByPublicId
+      .mockResolvedValueOnce(profile())
+      .mockResolvedValueOnce(profile({verificationStatus: VerificationStatus.Suspended}));
+    consultations.getFutureActiveForDoctor.mockRejectedValueOnce(new Error('consultations read down'));
+
+    const result = await service.suspend('doc-public-10', ADMIN_ID, 'reason', CID);
+
+    expect(trx.commit).toHaveBeenCalledTimes(1);
+    expect(trx.rollback).not.toHaveBeenCalled();
+    expect(identity.setUserStatus).toHaveBeenCalledWith(55, 'suspended', {reason: 'reason', correlationId: CID});
+    expect(logger.error).toHaveBeenCalledWith(expect.stringContaining('flagging failed'), expect.any(Object));
+    expect(result.verificationStatus).toBe(VerificationStatus.Suspended);
   });
 });
 

@@ -14,6 +14,7 @@ export enum AuditAction {
   DoctorApprove = 'doctor.approve',
   DoctorReject = 'doctor.reject',
   DoctorSuspend = 'doctor.suspend',
+  DoctorSuspendConsultationsFlagged = 'doctor.suspend.consultations_flagged',
 }
 
 // The kind of resource an entry is about. Persisted to `entity_type`.
