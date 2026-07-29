@@ -419,13 +419,35 @@ describe('attachments', () => {
 
 // ─────────────────────────────── patient list (RECORDS_PORT source) ───────────────────────────────
 describe('listForPatient', () => {
-  it('delegates to the patient-scoped keyset read', async () => {
-    const page = {data: [record()], meta: {nextCursor: null, hasMore: false, count: 1}};
+  it('delegates to the patient-scoped keyset read and awaits a blocking access audit', async () => {
+    const page = {data: [record(), record({id: 78})], meta: {nextCursor: null, hasMore: false, count: 2}};
     listByPatientId.mockResolvedValue(page);
 
-    const out = await service.listForPatient(PATIENT_PROFILE_ID, {limit: 20});
+    const out = await service.listForPatient(PATIENT_PROFILE_ID, DOCTOR_USER_ID, {limit: 20});
 
     expect(listByPatientId).toHaveBeenCalledWith(PATIENT_PROFILE_ID, {limit: 20});
     expect(out).toBe(page);
+    // Clinical access is audited BEFORE returning: actor = verified subject, entity = the patient,
+    // metadata carries the disclosed count. Autonomous (no trx) — a read, like getRecordForCaller.
+    expect(audit.record).toHaveBeenCalledWith(
+      expect.objectContaining({
+        actorUserId: DOCTOR_USER_ID,
+        action: AuditAction.RecordsListed,
+        entityType: AuditEntityType.MedicalRecord,
+        entityId: PATIENT_PROFILE_ID,
+        metadata: {count: 2},
+      }),
+    );
+    expect(audit.record).toHaveBeenCalledTimes(1);
+    expect((audit.record as jest.Mock).mock.calls[0]).toHaveLength(1); // no conn ⇒ autonomous
+  });
+
+  it('fails the list when the blocking audit rejects (audit-failure-fails-access)', async () => {
+    listByPatientId.mockResolvedValue({data: [record()], meta: {nextCursor: null, hasMore: false, count: 1}});
+    audit.record.mockRejectedValue(AuditWriteFailedError);
+
+    await expect(service.listForPatient(PATIENT_PROFILE_ID, DOCTOR_USER_ID, {limit: 20})).rejects.toBe(
+      AuditWriteFailedError,
+    );
   });
 });

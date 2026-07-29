@@ -339,9 +339,24 @@ describe('noShow', () => {
     expect(updateConsultation.mock.calls[0][1]).toMatchObject({status: ConsultationStatus.NoShow, cancelReason: 'patient never joined'});
   });
 
+  it('waiting → no_show after starts + grace', async () => {
+    lockByPublicId.mockResolvedValue(consultation({status: ConsultationStatus.Waiting, startsAt: addTime(-20, 'm'), endsAt: addTime(10, 'm')}));
+    updateConsultation.mockResolvedValue(consultation({status: ConsultationStatus.NoShow}));
+    await service.noShow(doctorCaller, 'cons-pub');
+    expect(updateConsultation.mock.calls[0][1]).toMatchObject({status: ConsultationStatus.NoShow});
+  });
+
   it('rejects a no-show before starts + grace with 422 NoShowTooEarly', async () => {
     lockByPublicId.mockResolvedValue(consultation({status: ConsultationStatus.Booked, startsAt: addTime(5, 'm'), endsAt: addTime(35, 'm')}));
     await expect(service.noShow(doctorCaller, 'cons-pub')).rejects.toBe(NoShowTooEarlyError);
+  });
+
+  it('rejects no_show once the doctor has started (in_progress) → 422 InvalidTransition', async () => {
+    // A started consultation means the patient demonstrably showed; no_show is no longer valid even
+    // though the grace period has elapsed (would previously have passed assertActive).
+    lockByPublicId.mockResolvedValue(consultation({status: ConsultationStatus.InProgress, startsAt: addTime(-20, 'm'), endsAt: addTime(10, 'm')}));
+    await expect(service.noShow(doctorCaller, 'cons-pub')).rejects.toBe(InvalidTransitionError);
+    expect(updateConsultation).not.toHaveBeenCalled();
   });
 });
 

@@ -38,9 +38,10 @@ it('lists scoped to patientId and maps to MedicalRecordDto with cursor meta', as
   const service = makeService({data: [record(1)], meta});
   const adapter = new RecordsPortAdapter(service);
 
-  const page = await adapter.listForPatient({patientId: 20, cursor: 'c1', limit: 20});
+  const page = await adapter.listForPatient({patientId: 20, actorUserId: 999, cursor: 'c1', limit: 20});
 
-  expect(service.listForPatient).toHaveBeenCalledWith(20, {limit: 20, cursor: 'c1'});
+  // The verified actor is threaded through to the service so the read is audited there.
+  expect(service.listForPatient).toHaveBeenCalledWith(20, 999, {limit: 20, cursor: 'c1'});
   expect(page.meta).toBe(meta);
   expect(page.data[0]).toBeInstanceOf(MedicalRecordDto);
   expect(page.data[0].id).toBe('rec-1');

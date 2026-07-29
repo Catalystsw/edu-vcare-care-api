@@ -1,5 +1,7 @@
 import {type NextFunction, type Request, type Response, Router} from 'express';
 import {container} from '../../lib/di/container';
+import {rateLimit} from '../../lib/http/rate-limit';
+import {toMs} from '../../pkg/utils/time';
 import type {DoctorsDiscoveryController} from './controller/doctors-discovery.controller';
 import {DOCTORS_DISCOVERY_TOKENS} from './tokens';
 
@@ -8,10 +10,9 @@ import {DOCTORS_DISCOVERY_TOKENS} from './tokens';
 // `/doctors/me`, so this router is the fall-through that captures the public search (`GET /`),
 // detail (`GET /:id`) and slots (`GET /:id/slots`). See the WIRING MANIFEST for the exact ordering.
 //
-// All three routes are PUBLIC (unauthenticated, security:[]). They SHOULD sit behind the
-// public-search rate limiter (spec §6, CLAUDE.md §14 → 429 TooManyRequests), and the compute-heavy
-// slots route behind its own limiter — but no shared rate-limiter middleware exists in lib/ yet, so
-// it is NOT applied here (documented gap; add once the limiter lands, before this router).
+// All three routes are PUBLIC (unauthenticated, security:[]). The abuse-prone search and the
+// compute-heavy slots route sit behind the shared IP-keyed rate limiter (spec §6, CLAUDE.md §14 →
+// 429 TooManyRequests); the plain detail read is left unlimited.
 //
 // The controller is resolved LAZILY (per request) so `registerDoctorsDiscovery(container)` can run
 // first regardless of import order (tsyringe returns the same singleton each call).
@@ -23,12 +24,16 @@ function controller(): DoctorsDiscoveryController {
   );
 }
 
-doctorsDiscoveryRoutes.get('/', (req: Request, res: Response, next: NextFunction) =>
-  controller().search(req, res, next),
+doctorsDiscoveryRoutes.get(
+  '/',
+  rateLimit('doctor-search', {windowMs: toMs(1, 'm'), max: 60, keyBy: 'ip'}),
+  (req: Request, res: Response, next: NextFunction) => controller().search(req, res, next),
 );
 
-doctorsDiscoveryRoutes.get('/:id/slots', (req: Request, res: Response, next: NextFunction) =>
-  controller().getSlots(req, res, next),
+doctorsDiscoveryRoutes.get(
+  '/:id/slots',
+  rateLimit('doctor-slots', {windowMs: toMs(1, 'm'), max: 30, keyBy: 'ip'}),
+  (req: Request, res: Response, next: NextFunction) => controller().getSlots(req, res, next),
 );
 
 doctorsDiscoveryRoutes.get('/:id', (req: Request, res: Response, next: NextFunction) =>

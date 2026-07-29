@@ -18,8 +18,11 @@ export interface ConsultationRelationshipPort {
 // Record listing seam (spec §3.4, §7). BOUND BY THE `records` MODULE (US5). `patients` runs the
 // access check for GET /patients/{id}/records, then delegates the listing/DTO/audit-on-read to
 // this port scoped to the resolved `patientId`. Until US5 binds it the route returns 501.
+// `actorUserId` is the verified JWT subject (never client-supplied) — the `records` module records
+// the mandatory clinical-access audit for this treating-physician history read (CLAUDE.md §13).
 export interface RecordsListForPatientParams {
   patientId: number; // resolved target patient_profiles.id (never client-supplied)
+  actorUserId: number; // verified JWT subject — audited as the accessor
   cursor?: string;
   limit: number;
 }

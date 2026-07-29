@@ -2,7 +2,9 @@ import type {NextFunction, Request, Response} from 'express';
 import {Router} from 'express';
 import {authenticate} from '../../lib/auth/authenticate';
 import {container} from '../../lib/di/container';
+import {rateLimit} from '../../lib/http/rate-limit';
 import {idempotency} from '../../lib/idempotency/idempotency';
+import {toMs} from '../../pkg/utils/time';
 import type {DoctorsController} from './controller/doctors.controller';
 import {DOCTORS_CONTROLLER} from './tokens';
 
@@ -19,10 +21,14 @@ function resolveController(): DoctorsController {
   return container.resolve<DoctorsController>(DOCTORS_CONTROLLER);
 }
 
-// NOTE: apply + upload-url are abuse-prone writes; the platform rate limiter (spec §6) is applied
-// here once the shared limiter middleware lands (not yet present in lib/).
-doctorsRoutes.post('/apply', authenticate, idempotency(), (req: Request, res: Response, next: NextFunction) =>
-  resolveController().apply(req, res, next),
+// apply + upload-url are abuse-prone writes; the shared user-keyed rate limiter (spec §6, CLAUDE.md
+// §14) sits after `authenticate` (so the bucket is the verified subject) and before idempotency.
+doctorsRoutes.post(
+  '/apply',
+  authenticate,
+  rateLimit('doctor-apply', {windowMs: toMs(1, 'h'), max: 10, keyBy: 'user'}),
+  idempotency(),
+  (req: Request, res: Response, next: NextFunction) => resolveController().apply(req, res, next),
 );
 
 doctorsRoutes.get('/me', authenticate, (req: Request, res: Response, next: NextFunction) =>
@@ -36,6 +42,7 @@ doctorsRoutes.patch('/me', authenticate, idempotency(), (req: Request, res: Resp
 doctorsRoutes.post(
   '/me/documents/upload-url',
   authenticate,
+  rateLimit('doctor-upload-url', {windowMs: toMs(1, 'm'), max: 20, keyBy: 'user'}),
   idempotency(),
   (req: Request, res: Response, next: NextFunction) => resolveController().createUploadUrl(req, res, next),
 );

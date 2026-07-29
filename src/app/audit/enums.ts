@@ -5,6 +5,7 @@
 // Dotted verbs describing WHAT happened. Persisted to `action`.
 export enum AuditAction {
   RecordRead = 'record.read',
+  RecordsListed = 'records.listed',
   RecordCreate = 'record.create',
   RecordAmend = 'record.amend',
   RecordUpdate = 'record.update',

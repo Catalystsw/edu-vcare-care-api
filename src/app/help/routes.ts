@@ -2,7 +2,9 @@ import {type NextFunction, type Request, type Response, Router} from 'express';
 import {authenticate} from '../../lib/auth/authenticate';
 import {restrictTo} from '../../lib/auth/restrict-to';
 import {container} from '../../lib/di/container';
+import {rateLimit} from '../../lib/http/rate-limit';
 import {idempotency} from '../../lib/idempotency/idempotency';
+import {toMs} from '../../pkg/utils/time';
 import type {HelpArticleController} from './controller/help-article.controller';
 import {HELP_TOKENS} from './tokens';
 
@@ -16,8 +18,10 @@ function controller(): HelpArticleController {
   return container.resolve<HelpArticleController>(HELP_TOKENS.HelpArticleController);
 }
 
-helpRoutes.get('/', (req: Request, res: Response, next: NextFunction) =>
-  controller().list(req, res, next),
+helpRoutes.get(
+  '/',
+  rateLimit('help-articles', {windowMs: toMs(1, 'm'), max: 60, keyBy: 'ip'}),
+  (req: Request, res: Response, next: NextFunction) => controller().list(req, res, next),
 );
 
 helpRoutes.post(

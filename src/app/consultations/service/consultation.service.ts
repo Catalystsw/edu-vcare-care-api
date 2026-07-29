@@ -202,7 +202,15 @@ export class ConsultationsService {
   ): Promise<ConsultationView> {
     return this.inLifecycleTrx(caller, publicId, (consultation, participation) => {
       this.assertDoctorOrAdmin(participation);
-      this.assertActive(consultation);
+      // Only a not-yet-started consultation can be marked no_show (spec §4.2 rule 15). Once the
+      // doctor has `start`ed (in_progress) the patient demonstrably showed, so no_show is an invalid
+      // transition — restrict the source states to booked|waiting (anything else → InvalidTransition).
+      if (
+        consultation.status !== ConsultationStatus.Booked &&
+        consultation.status !== ConsultationStatus.Waiting
+      ) {
+        throw InvalidTransitionError;
+      }
       if (isPast(addTime(NO_SHOW_GRACE_MINUTES, 'm', consultation.startsAt)) === false) {
         throw NoShowTooEarlyError;
       }

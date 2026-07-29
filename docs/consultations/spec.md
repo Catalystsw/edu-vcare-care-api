@@ -5,7 +5,7 @@ service: care-service
 module: consultations
 status: approved
 diataxis: reference
-last_verified: 2026-07-28
+last_verified: 2026-07-29
 tags: [module, consultations, booking, lifecycle, exclusion-constraint, idempotency, spec]
 related:
   - brainstorm
@@ -298,13 +298,16 @@ action (e.g. the patient calling `start`/`meeting-link`, which are assigned-doct
 12. **`join`** (`booked → waiting`): allowed **only within the session window** = `starts_at − 10min`
     through `ends_at` (PRD #4, env `SESSION_WINDOW_LEAD_MINUTES=10`); outside → `422 OutsideSessionWindow`.
     Sets `joined_at` (first join only) and returns the stored `meeting_url` in the response (rule 8).
-13. **`start`** (`waiting → in_progress`): assigned doctor only (else `403`); must be within the session
-    window; source state must be `waiting` else `422 InvalidTransition`.
+13. **`start`** (`waiting → in_progress`): assigned doctor only (else `403`); source state must be
+    `waiting` else `422 InvalidTransition`. (No session-window check — the error table above is
+    authoritative: `start` gates on assigned-doctor + the `waiting→in_progress` edge only.)
 14. **`complete`** (`in_progress → completed`): assigned doctor only; unlocks record creation (the
     `records` module gates `POST /consultations/{id}/record` on `status='completed'`).
-15. **`no-show`** (`active → no_show`): assigned doctor or admin; allowed **only after** `starts_at +
-    grace` (PRD #4, env `NO_SHOW_GRACE_MINUTES=15`) — before that → `422 NoShowTooEarly`. Prevents closing
-    out a patient who is merely early.
+15. **`no-show`** (`booked`/`waiting` → `no_show`): assigned doctor or admin; the source state must be
+    `booked` or `waiting` (else `422 InvalidTransition`) — once the doctor has `start`ed the session
+    (`in_progress`) the patient demonstrably showed, so `no_show` is no longer valid. Allowed **only
+    after** `starts_at + grace` (PRD #4, env `NO_SHOW_GRACE_MINUTES=15`) — before that → `422
+    NoShowTooEarly`. Prevents closing out a patient who is merely early.
 16. **`meeting-link`** (set `meeting_url`): assigned doctor only (else `403`); allowed while the
     consultation is active (`booked`/`waiting`/`in_progress`), typically set when confirming ahead of the
     session. Care stores the opaque URL; it never validates or resolves it (ADR 0009).

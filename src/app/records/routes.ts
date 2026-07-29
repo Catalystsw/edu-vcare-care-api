@@ -2,7 +2,9 @@ import type {NextFunction, Request, Response} from 'express';
 import {Router} from 'express';
 import {authenticate} from '../../lib/auth/authenticate';
 import {container} from '../../lib/di/container';
+import {rateLimit} from '../../lib/http/rate-limit';
 import {idempotency} from '../../lib/idempotency/idempotency';
+import {toMs} from '../../pkg/utils/time';
 import type {RecordsController} from './controller/records.controller';
 import {RECORDS_CONTROLLER} from './tokens';
 
@@ -13,9 +15,9 @@ import {RECORDS_CONTROLLER} from './tokens';
 // the non-strict idempotency middleware (CLAUDE.md §10; spec §3 — header optional). The controller
 // is resolved lazily per request so importing this module never precedes `registerRecords` in boot.
 //
-// SECURITY NOTE: `upload-url` is an abuse-prone write; the platform rate limiter (spec §6) is
-// applied here once the shared limiter middleware lands in lib/ (not yet present — same posture as
-// doctors `upload-url`). See the WIRING MANIFEST.
+// SECURITY NOTE: `upload-url` is an abuse-prone write; it sits behind the shared user-keyed rate
+// limiter (spec §6, CLAUDE.md §14 → 429 TooManyRequests) after `authenticate` and before idempotency
+// — same posture as doctors `upload-url`.
 
 function resolveController(): RecordsController {
   return container.resolve<RecordsController>(RECORDS_CONTROLLER);
@@ -42,6 +44,7 @@ recordsRoutes.get('/:id/amendments', authenticate, (req: Request, res: Response,
 recordsRoutes.post(
   '/:id/attachments/upload-url',
   authenticate,
+  rateLimit('record-upload-url', {windowMs: toMs(1, 'm'), max: 20, keyBy: 'user'}),
   idempotency(),
   (req: Request, res: Response, next: NextFunction) => resolveController().uploadUrl(req, res, next),
 );

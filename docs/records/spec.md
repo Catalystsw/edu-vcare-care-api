@@ -448,11 +448,17 @@ RecordsPortAdapter, 28 cases). `npm run typecheck` clean.
   router; it only needed the `RECORDS_PORT` rebind above.
 
 **Decisions / deviations for review:**
-- **`GET /patients/{id}/records` audit gap.** The `RecordsPort` signature (`{patientId, cursor, limit}`,
-  owned by `patients/types.ts` — outside this module's edit scope) carries no actor, so the read
-  cannot be audited inside `RecordsPortAdapter`. The actor is known at the patients access-check
-  seam (`PatientController → assertRecordAccess`); auditing this one read belongs there (or requires
-  threading `actorUserId` through `RecordsPort`). The other seven record endpoints are fully audited.
+- **`GET /patients/{id}/records` — treating-physician history read, now audited (RESOLVED).** This
+  endpoint intentionally returns the patient's **FULL medical-record history** to a treating
+  (consulted) doctor — an explicit "treating physician sees history" decision (access gated by
+  `PatientService.assertRecordAccess`: self OR a doctor with a consultation relationship; cross-owner
+  → 404). Because that disclosure is a clinical access, it is audited like every other record read:
+  the `RecordsPort.listForPatient` signature now carries `actorUserId` (the verified JWT subject,
+  threaded `PatientController → RecordsPortAdapter → RecordsService`), and `RecordsService.listForPatient`
+  `await`s an `records.listed` audit entry (`entityType=medical_record`, `entityId=patientId`,
+  `metadata={count}`) BEFORE returning — a failed audit fails the read (CLAUDE.md §13, rule 9). All
+  eight record surfaces are now fully audited. (Supersedes the earlier "audit gap" note: the actor is
+  threaded through the port rather than audited at the patients seam.)
 - **`upload-url` audited as `record.attachment.add`** (metadata `{recordId}`, no `attachmentId`) — the
   audit enums (owned by the `audit` module) expose no dedicated upload-url action.
 - Open questions §8 (403→404 mapping, amendments-as-array, fixed `created_at DESC` keyset) implemented

@@ -87,7 +87,12 @@ export class PatientController {
       const recordsPort = container.resolve<RecordsPort>(PATIENT_TOKENS.RecordsPort);
       const limit = this.parseLimit(req.query.limit);
       const cursor = typeof req.query.cursor === 'string' ? req.query.cursor : undefined;
-      const page = await recordsPort.listForPatient({patientId: target.id, cursor, limit});
+      const page = await recordsPort.listForPatient({
+        patientId: target.id,
+        actorUserId: req.user!.userId,
+        cursor,
+        limit,
+      });
       sendPaginated(res, page.data, page.meta);
     } catch (err) {
       next(err);

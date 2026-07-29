@@ -296,10 +296,24 @@ export class RecordsService {
   // NOTE: the ACCESS check (self OR assigned doctor; cross-owner → 404) is performed by
   // PatientService.assertRecordAccess BEFORE this runs; the resolved `patientId` is never
   // client-supplied. This method only lists (no attachments — a list omits them to avoid N+1;
-  // fetch GET /records/{id} for the signed attachments). Audit of THIS read is owned by the
-  // patients access-check path (it holds the actor) — see the RecordsPortAdapter note.
-  async listForPatient(patientId: number, params: RecordPageParams): Promise<Page<MedicalRecord>> {
-    return recordRepo.listByPatientId(patientId, params);
+  // fetch GET /records/{id} for the signed attachments). `actorUserId` is threaded from the
+  // patients access-check seam (the verified JWT subject) so this treating-physician history read
+  // is audited like every other clinical access: the audit is AWAITED before the DTOs leave, and a
+  // failed audit fails the read (CLAUDE.md §13, spec §4 rule 9).
+  async listForPatient(
+    patientId: number,
+    actorUserId: number,
+    params: RecordPageParams,
+  ): Promise<Page<MedicalRecord>> {
+    const page = await recordRepo.listByPatientId(patientId, params);
+    await this.audit.record({
+      actorUserId,
+      action: AuditAction.RecordsListed,
+      entityType: AuditEntityType.MedicalRecord,
+      entityId: patientId,
+      metadata: {count: page.data.length},
+    });
+    return page;
   }
 
   // ======================================================================================

@@ -3,7 +3,9 @@ import {Router} from 'express';
 import {authenticate} from '../../lib/auth/authenticate';
 import {restrictTo} from '../../lib/auth/restrict-to';
 import {container} from '../../lib/di/container';
+import {rateLimit} from '../../lib/http/rate-limit';
 import {idempotency} from '../../lib/idempotency/idempotency';
+import {toMs} from '../../pkg/utils/time';
 import type {ConsultationsController} from './controller/consultations.controller';
 import {CONSULTATIONS_CONTROLLER} from './tokens';
 
@@ -24,6 +26,7 @@ consultationsRoutes.post(
   '/',
   authenticate,
   restrictTo('patient'),
+  rateLimit('consultation-book', {windowMs: toMs(1, 'm'), max: 20, keyBy: 'user'}),
   idempotency({strict: true}),
   (req: Request, res: Response, next: NextFunction) => resolveController().create(req, res, next),
 );
