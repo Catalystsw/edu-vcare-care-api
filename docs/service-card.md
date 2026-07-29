@@ -3,7 +3,7 @@ title: Care Service — Service Card
 owner: care-team
 service: care-service
 status: stable
-last_verified: 2026-07-23
+last_verified: 2026-07-29
 tags: [service-card, catalog]
 related: [index, runbook, system-design]
 sync_to_hub: catalog/care-service.card.md
@@ -33,12 +33,35 @@ help content. Computes availability per
 request (**slots are never stored**) and guarantees a doctor can never be double-booked. Holds only
 `user_id` **references** to Identity — never a password, never a token, never an Identity DB read.
 
+**Status:** Phase-1 complete — all 11 domain modules built, review-clean, unit-tested (integration +
+manual-QA pending live infra): specialties, doctors (onboarding/self-service), doctors-discovery,
+admin, schedules, patients, consultations, records, help, audit, internal (+ `lib/identity-client`).
+
 ## Data owned
 Profiles & credentials: `doctor_profiles`, `verification_documents`, `patient_profiles`.
 Catalog & schedule: `specialties`, `doctor_specialties`, `working_hours`, `schedule_exceptions`,
 `consultation_types`. Consultations & clinical: `consultations`, `medical_records`,
 `medical_record_amendments`, `record_attachments`. Content & audit: `help_articles`, `audit_logs`. See
 [architecture/data-model.md](./architecture/data-model.md).
+
+## Endpoints (live)
+Full contract in [`contracts/openapi.yaml`](../contracts/openapi.yaml) (the source of truth). All under
+`/api` except `/internal/*` (network-isolated, service-token only) and `/api/health`.
+
+| Area | Endpoints |
+|---|---|
+| **Specialties** | `GET /specialties` (public) · `POST /specialties` · `PATCH /specialties/{id}` (admin) |
+| **Doctors — onboarding/self** | `POST /doctors/apply` · `GET /doctors/me` · `PATCH /doctors/me` · `POST /doctors/me/documents/upload-url` · `POST /doctors/me/documents` · `GET /doctors/me/application` |
+| **Doctors — discovery (public)** | `GET /doctors` (search) · `GET /doctors/{id}` (detail) · `GET /doctors/{id}/slots` |
+| **Schedules (doctor self)** | `GET`/`PUT /doctors/me/working-hours` · `GET`/`POST /doctors/me/exceptions` · `DELETE /doctors/me/exceptions/{id}` · `GET`/`POST /doctors/me/consultation-types` · `PATCH /doctors/me/consultation-types/{id}` |
+| **Admin** | `GET /admin/applications` · `GET /admin/applications/{id}` · `PATCH /admin/applications/{id}/approve` · `PATCH /admin/applications/{id}/reject` · `PATCH /admin/doctors/{id}/suspend` |
+| **Patients** | `GET /patients/me` · `PATCH /patients/me` · `GET /patients/{id}` · `GET /patients/{id}/records` |
+| **Consultations** | `POST /consultations` (patient book) · `GET /consultations` · `GET /consultations/waiting-room` · `GET /consultations/calendar` · `GET /consultations/{id}` · `PATCH /consultations/{id}/{reschedule\|cancel\|meeting-link\|join\|start\|complete\|no-show}` |
+| **Records** | `POST /consultations/{id}/record` · `GET /records/{id}` · `PATCH /records/{id}` · `GET /records/{id}/amendments` · `POST /records/{id}/attachments/upload-url` · `POST /records/{id}/attachments` · `DELETE /records/{id}/attachments/{aid}` |
+| **Help** | `GET /help-articles` · `GET /help-articles/{id}` (public) · `POST /help-articles` · `PATCH /help-articles/{id}` · `DELETE /help-articles/{id}` (admin) |
+| **Audit** | `GET /audit-logs` (admin) |
+| **Internal (S2S)** | `GET /internal/doctors/{userId}/summary` (service-token only) |
+| **Health** | `GET /api/health` (DB + Redis) |
 
 ## Depends on
 | Kind | Source | For | Failure policy |
