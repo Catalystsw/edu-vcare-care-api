@@ -2,6 +2,7 @@ import {container} from 'tsyringe';
 import {TOKENS} from './tokens';
 import {Logger} from '../logger/logger';
 import {IdentityClient} from '../identity-client/identity-client';
+import {LlmClient} from '../llm-client/llm-client';
 import {cacheProvider} from '../cache/init';
 import {AuditService} from '../../app/audit/service/audit.service';
 import {AuditController} from '../../app/audit/controller/audit.controller';
@@ -15,6 +16,7 @@ import {registerConsultations} from '../../app/consultations/register';
 import {registerDoctorsDiscovery} from '../../app/doctors-discovery/register';
 import {registerRecords} from '../../app/records/register';
 import {registerInternal} from '../../app/internal/register';
+import {registerAi} from '../../app/ai/register';
 import {PATIENT_TOKENS} from '../../app/patients/tokens';
 import type {ConsultationRelationshipPort} from '../../app/patients/types';
 
@@ -25,6 +27,10 @@ import type {ConsultationRelationshipPort} from '../../app/patients/types';
 container.registerSingleton<Logger>(TOKENS.Logger, Logger);
 container.registerInstance(TOKENS.CacheProvider, cacheProvider);
 container.registerSingleton<IdentityClient>(TOKENS.IdentityClient, IdentityClient);
+// The OpenAI seam (Phase-2a, ADR 0010). Registering it constructs NOTHING: the SDK client is built
+// lazily on the first provider call, so an AI_ENABLED=false deployment never instantiates it and
+// never needs a key.
+container.registerSingleton<LlmClient>(TOKENS.LlmClient, LlmClient);
 
 // audit module (CLAUDE.md §5.5/§5.6 — service + controller registered at boot).
 container.registerSingleton<AuditService>(TOKENS.AuditService, AuditService);
@@ -85,5 +91,15 @@ registerDoctorsDiscovery(container);
 // RecordsPort → RecordsPortAdapter (last registration wins), replacing the unbound "→ 501" state
 // so GET /patients/{id}/records lists instead of returning RecordsListingNotImplemented.
 registerRecords(container);
+
+// Phase-2a: ai (LLM complaint parsing, ADR 0010). MUST run AFTER registerSpecialties (AiService
+// injects SpecialtiesService for the slug allow-list + prompt catalog), after the AuditService
+// registration (audit composes into its transaction), and after TOKENS.LlmClient above.
+//
+// This is the LAST edge in the graph on purpose: nothing registered before it may inject AI_SERVICE.
+// The dependency direction is one-way (`ai → specialties`, `ai → audit`), so no Care core path can
+// ever gain a dependency on the LLM (ai spec §13.3). Registering it constructs nothing — the OpenAI
+// SDK client is built lazily on the first provider call.
+registerAi(container);
 
 export {container};

@@ -45,6 +45,45 @@ const schema = z.object({
 
   // CORS.
   CORS_ORIGINS: z.string().default('http://localhost:3000'),
+
+  // ── OpenAI (Phase-2a LLM; ADR 0010, ai spec §14) ───────────────────────────
+  // SECRET — no default. Name matches the operator's existing .env (OPENAI_KEY, not
+  // OPENAI_API_KEY). Optional at the schema level and made REQUIRED by the superRefine
+  // below whenever AI_ENABLED=true, so a disabled deployment boots without a key while an
+  // enabled one can never boot without one (CLAUDE.md §8 "fail loudly at boot").
+  OPENAI_KEY: z.string().min(1).optional(),
+  OPENAI_BASE_URL: z.string().url().default('https://api.openai.com/v1'),
+  // PINNED dated snapshot (ai spec §14.1). Never a floating alias — a floating model under a
+  // versioned prompt makes a quality regression un-attributable.
+  OPENAI_MODEL: z.string().min(1).default('gpt-5.4-mini-2026-03-17'),
+  OPENAI_MAX_OUTPUT_TOKENS: z.coerce.number().int().positive().max(4096).default(600),
+  OPENAI_TIMEOUT_MS: z.coerce.number().int().positive().default(10_000),
+  // Observability ONLY — feeds the estimated-cost log field. NEVER used for enforcement
+  // (ADR 0012 enforces TOKENS). Committed values are unverified PLACEHOLDERS (spec §14.2);
+  // `0` means "cost estimation off", the safe default.
+  OPENAI_PRICE_PER_1M_INPUT: z.coerce.number().nonnegative().default(0),
+  OPENAI_PRICE_PER_1M_OUTPUT: z.coerce.number().nonnegative().default(0),
+
+  // ── AI module guards (ai spec §14) ─────────────────────────────────────────
+  // Kill switch. Defaults to OFF so no deployment can spend money by accident.
+  AI_ENABLED: z
+    .enum(['true', 'false'])
+    .default('false')
+    .transform((v) => v === 'true'),
+  AI_USER_RPM: z.coerce.number().int().positive().default(6),
+  AI_IP_RPM: z.coerce.number().int().positive().default(20),
+  AI_USER_DAILY_TOKEN_BUDGET: z.coerce.number().int().positive().default(20_000),
+  AI_GLOBAL_DAILY_TOKEN_BUDGET: z.coerce.number().int().positive().default(1_000_000),
+  AI_RETENTION_DAYS: z.coerce.number().int().positive().max(365).default(30),
+}).superRefine((v, ctx) => {
+  // Required-when-enabled: only the SECRET is conditional (the model has a pinned default).
+  if (v.AI_ENABLED === true && !v.OPENAI_KEY) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['OPENAI_KEY'],
+      message: 'required when AI_ENABLED=true',
+    });
+  }
 });
 
 const result = schema.safeParse(process.env);
@@ -89,5 +128,25 @@ export const env = {
   },
   cors: {
     origins: parsed.CORS_ORIGINS.split(',').map((o) => o.trim()),
+  },
+  // Provider config for lib/llm-client (the ONLY consumer). `key` is '' only in the
+  // AI_ENABLED=false case, which AiService short-circuits before the SDK is constructed.
+  openai: {
+    key: parsed.OPENAI_KEY ?? '',
+    baseUrl: parsed.OPENAI_BASE_URL,
+    model: parsed.OPENAI_MODEL,
+    maxOutputTokens: parsed.OPENAI_MAX_OUTPUT_TOKENS,
+    timeoutMs: parsed.OPENAI_TIMEOUT_MS,
+    pricePer1mInput: parsed.OPENAI_PRICE_PER_1M_INPUT,
+    pricePer1mOutput: parsed.OPENAI_PRICE_PER_1M_OUTPUT,
+  },
+  // AI module guards (kill switch, admission RPM, daily token budgets, retention).
+  ai: {
+    enabled: parsed.AI_ENABLED,
+    userRpm: parsed.AI_USER_RPM,
+    ipRpm: parsed.AI_IP_RPM,
+    userDailyTokenBudget: parsed.AI_USER_DAILY_TOKEN_BUDGET,
+    globalDailyTokenBudget: parsed.AI_GLOBAL_DAILY_TOKEN_BUDGET,
+    retentionDays: parsed.AI_RETENTION_DAYS,
   },
 } as const;

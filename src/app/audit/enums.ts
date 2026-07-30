@@ -15,6 +15,11 @@ export enum AuditAction {
   DoctorReject = 'doctor.reject',
   DoctorSuspend = 'doctor.suspend',
   DoctorSuspendConsultationsFlagged = 'doctor.suspend.consultations_flagged',
+  // Phase-2a AI (docs/ai/spec.md §11). Every persisted parse attempt is attested; a red flag adds a
+  // second entry. Metadata is scalars only — NEVER the complaint, the model output, or a symptom
+  // label (only counts and the non-reversible input_sha256 fingerprint).
+  AiComplaintParse = 'ai.complaint_parse',
+  AiRedFlagEscalated = 'ai.red_flag_escalated',
 }
 
 // The kind of resource an entry is about. Persisted to `entity_type`.
@@ -26,4 +31,6 @@ export enum AuditEntityType {
   PatientProfile = 'patient_profile',
   Specialty = 'specialty',
   HelpArticle = 'help_article',
+  // An `ai_inferences` row — a spend-and-outcome record, NOT a clinical record (ai spec §2.1).
+  AiInference = 'ai_inference',
 }

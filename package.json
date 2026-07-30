@@ -14,7 +14,8 @@
     "test": "jest",
     "test:integration": "jest --config jest.integration.config.js",
     "migrate": "tsx ./node_modules/knex/bin/cli.js --knexfile src/lib/knex/knexfile.ts migrate:latest",
-    "migrate:make": "tsx ./node_modules/knex/bin/cli.js --knexfile src/lib/knex/knexfile.ts migrate:make -x ts"
+    "migrate:make": "tsx ./node_modules/knex/bin/cli.js --knexfile src/lib/knex/knexfile.ts migrate:make -x ts",
+    "purge:ai": "tsx scripts/purge-ai-inferences.ts"
   },
   "dependencies": {
     "class-transformer": "^0.5.1",

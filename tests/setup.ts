@@ -50,6 +50,12 @@ const defaults: Record<string, string> = {
   S3_REGION: 'us-east-1',
   COOKIE_SECURE: 'false',
   CORS_ORIGINS: 'http://localhost:3000',
+  // AI (Phase-2a). OPENAI_KEY becomes REQUIRED as soon as a suite sets AI_ENABLED=true, so a
+  // dummy is provisioned here for every worker — an obviously-fake value that could never be a
+  // real credential. NO test may ever spend a real token (ai spec §16.2), which is why the base
+  // URL also defaults to loopback: even a misconfigured suite cannot reach api.openai.com.
+  OPENAI_KEY: 'sk-test-not-a-real-key',
+  OPENAI_BASE_URL: 'http://127.0.0.1:4010/v1',
 };
 for (const [key, value] of Object.entries(defaults)) {
   if (!process.env[key]) {

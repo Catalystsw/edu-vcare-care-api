@@ -10,6 +10,7 @@ import {adminRoutes} from './app/admin/routes';
 import {consultationsRoutes} from './app/consultations/routes';
 import {doctorsDiscoveryRoutes} from './app/doctors-discovery/routes';
 import {consultationRecordRoutes, recordsRoutes} from './app/records/routes';
+import {aiRoutes} from './app/ai/routes';
 
 // Root API router, mounted at /api in app.ts. Module routers are added here
 // as bounded contexts land (doctors, specialties, schedules, consultations,
@@ -37,6 +38,11 @@ routes.use('/consultations', consultationsRoutes);
 // the consultations router (no path collision — consultations has no `/:id/record`).
 routes.use('/records', recordsRoutes);
 routes.use('/consultations', consultationRecordRoutes);
+// ai (Phase-2a LLM complaint parsing). Both paths are plain literal segments — `/complaint-parses`
+// and `/inferences` — with no route parameters, so there is no collision with anything above and no
+// ordering constraint. This mount and lib/di/container.ts are the ONLY two files in the repo that
+// reference src/app/ai/** — no Care core path may depend on the module (docs/ai/spec.md §13.3).
+routes.use('/ai', aiRoutes);
 
 // NOTE: `/internal` is deliberately NOT mounted here. It lives OUTSIDE the `/api` prefix,
 // mounted on the root app in src/app.ts (service-token only, network-isolated; §14).
