@@ -15,3 +15,7 @@ coverage/
 .vscode/
 .DS_Store
 *.log
+.icd10-cache/
+
+# Working JWTs minted for local manual QA — never commit a credential.
+*TOKEN.txt

@@ -17,6 +17,8 @@ import {registerDoctorsDiscovery} from '../../app/doctors-discovery/register';
 import {registerRecords} from '../../app/records/register';
 import {registerInternal} from '../../app/internal/register';
 import {registerAi} from '../../app/ai/register';
+import {registerIcd10} from '../../app/ai/icd10/register';
+import {EmbeddingsClient} from '../llm-client/embeddings';
 import {PATIENT_TOKENS} from '../../app/patients/tokens';
 import type {ConsultationRelationshipPort} from '../../app/patients/types';
 
@@ -31,6 +33,11 @@ container.registerSingleton<IdentityClient>(TOKENS.IdentityClient, IdentityClien
 // lazily on the first provider call, so an AI_ENABLED=false deployment never instantiates it and
 // never needs a key.
 container.registerSingleton<LlmClient>(TOKENS.LlmClient, LlmClient);
+// The OpenAI EMBEDDINGS seam (Phase-2b, ADR 0013). Same lazy posture: registering it constructs
+// nothing, so an ICD10_SEARCH_ENABLED=false deployment never instantiates the SDK and never needs a
+// key. A SEPARATE singleton from LlmClient — it carries its own circuit breaker, so a chat-model
+// outage cannot take ICD-10 search down, or the reverse.
+container.registerSingleton<EmbeddingsClient>(TOKENS.EmbeddingsClient, EmbeddingsClient);
 
 // audit module (CLAUDE.md §5.5/§5.6 — service + controller registered at boot).
 container.registerSingleton<AuditService>(TOKENS.AuditService, AuditService);
@@ -101,5 +108,15 @@ registerRecords(container);
 // ever gain a dependency on the LLM (ai spec §13.3). Registering it constructs nothing — the OpenAI
 // SDK client is built lazily on the first provider call.
 registerAi(container);
+
+// Phase-2b: ai/icd10 (embeddings-based ICD-10 search, ADR 0013). MUST run after
+// TOKENS.EmbeddingsClient and TOKENS.Logger above; it injects NOTHING from any app module, so it
+// has no other ordering constraint at all.
+//
+// The one-way edge holds here too, and more strictly than for `ai`: nothing may inject
+// ICD10_SEARCH_SERVICE — `records` in particular, where a diagnosis code is eventually typed. The
+// suggestion is advisory and the assigned doctor writes the code (CLAUDE.md §13.14), so no clinical
+// write path acquires a third-party dependency. Registering it constructs nothing.
+registerIcd10(container);
 
 export {container};

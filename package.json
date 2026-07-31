@@ -2,7 +2,7 @@
   "name": "vcare-care-api",
   "version": "0.1.0",
   "private": true,
-  "description": "Care Service — medical marketplace microservice of the Virtual Care Platform",
+  "description": "Care Service \u2014 medical marketplace microservice of the Virtual Care Platform",
   "license": "UNLICENSED",
   "scripts": {
     "build": "tsc",
@@ -15,7 +15,8 @@
     "test:integration": "jest --config jest.integration.config.js",
     "migrate": "tsx ./node_modules/knex/bin/cli.js --knexfile src/lib/knex/knexfile.ts migrate:latest",
     "migrate:make": "tsx ./node_modules/knex/bin/cli.js --knexfile src/lib/knex/knexfile.ts migrate:make -x ts",
-    "purge:ai": "tsx scripts/purge-ai-inferences.ts"
+    "purge:ai": "tsx scripts/purge-ai-inferences.ts",
+    "ingest:icd10": "tsx scripts/ingest-icd10.ts"
   },
   "dependencies": {
     "class-transformer": "^0.5.1",
@@ -24,6 +25,7 @@
     "cors": "^2.8.5",
     "dotenv": "^16.4.7",
     "express": "^5.1.0",
+    "fast-xml-parser": "^5.10.1",
     "helmet": "^8.0.0",
     "ioredis": "^5.4.2",
     "jsonwebtoken": "^9.0.2",

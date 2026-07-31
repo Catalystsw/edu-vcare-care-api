@@ -8,6 +8,7 @@ import {rateLimitStrict} from '../../lib/http/rate-limit-strict';
 import {idempotency} from '../../lib/idempotency/idempotency';
 import {toMs} from '../../pkg/utils/time';
 import type {AiController} from './controller/ai.controller';
+import {icd10Routes} from './icd10/routes';
 import {AI_CONTROLLER} from './tokens';
 
 // AI routes (ai spec §3.1). Mounted at `/ai` in src/routes.ts.
@@ -31,6 +32,15 @@ function resolveController(): AiController {
 }
 
 export const aiRoutes = Router();
+
+// Phase-2b ICD-10 semantic search (ADR 0013), mounted FIRST so `/ai/icd10/search` resolves in the
+// sub-router. There is no ambiguity to resolve — `/icd10` collides with neither literal path below
+// — but mounting it ahead of them keeps the intent unambiguous.
+//
+// It carries its OWN role guard (doctor + admin) rather than inheriting one, which is exactly why
+// the parent's `restrictTo('patient')` is applied PER ROUTE below and never router-wide: the two
+// surfaces under `/ai` deliberately serve opposite audiences.
+aiRoutes.use('/icd10', icd10Routes);
 
 // Middleware order is load-bearing:
 //   1. authenticate            -> 401

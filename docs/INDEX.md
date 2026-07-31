@@ -39,7 +39,7 @@ folder tree).
 | [architecture/integration-and-resilience.md](./architecture/integration-and-resilience.md) | service-token flow + the three Identity cases (degrade vs must-not-degrade) | explanation |
 | [architecture/security-and-privacy.md](./architecture/security-and-privacy.md) | RBAC + ownership, admin-never-clinical, 404-not-403, audit, signed URLs | explanation |
 | [architecture/observability.md](./architecture/observability.md) | structured logs, correlation propagation, health checks | how-to |
-| [architecture/future.md](./architecture/future.md) | what is still deferred: the four remaining Phase-2 AI capabilities and future events (**§1 amended 2026-07-31 — complaint parsing shipped *inside* Care, ADR 0010**) | explanation |
+| [architecture/future.md](./architecture/future.md) | what is still deferred: the **three** remaining Phase-2 AI capabilities and future events (**§1 amended twice on 2026-07-31 — complaint parsing shipped inside Care (ADR 0010), then ICD-10 search too (ADR 0013)**) | explanation |
 
 ## Per-module workflow (`docs/<module>/`)
 The per-module dev + review loop (`/brainstorm → /construct-spec → /develop → /write-tests →
@@ -49,6 +49,8 @@ and `docs/<module>/reviews/`.
 Each row's `spec.md` + `tasks.md` are the per-module source. **Phase-1: all modules implemented,
 review-clean, and unit-tested; integration + manual-QA suites pending live infra.** **Phase-2a: the
 `ai` module is implemented, unit- and integration-tested, and manual-QA'd against the real provider.**
+**Phase-2b: the `icd10` module is implemented, unit-tested, and manual-QA'd (27/27 curl cases)
+against real pgvector and the real provider; a Jest integration suite is still owed.**
 
 | Module | Read it when you need to… | Status |
 |---|---|---|
@@ -66,6 +68,7 @@ review-clean, and unit-tested; integration + manual-QA suites pending live infra
 | [audit/](./audit/) | the append-only audit trail (table + writer + admin read) | implemented |
 | [internal/](./internal/) | the sole S2S surface — `GET /internal/doctors/:userId/summary` | implemented |
 | [ai/](./ai/) | Phase-2a LLM complaint parsing — advisory routing hint, spend-guarded, kill-switched (ADR 0010) | implemented (Phase 2a) |
+| [icd10/](./icd10/) | Phase-2b ICD-10-CM semantic search — embeddings + pgvector, advisory coding suggestions (ADR 0013) | implemented (Phase 2b) |
 
 ## AI module (Phase 2a) — the per-doc breakdown
 Shipped **inside** Care rather than as the PRD's separate AI service ([ADR 0010](./adr/0010-llm-integration-inside-care.md)).
@@ -78,6 +81,22 @@ Read the spec before touching anything under `src/app/ai/` or `src/lib/llm-clien
 | [ai/tasks.md](./ai/tasks.md) | check what is done, and read the 12 as-built deviations from the spec | reference |
 | [ai/manual-qa.md](./ai/manual-qa.md) | see what was actually verified against the real provider — 50 pass / 1 fail / 8 not-verified, and the measured red-flag backstop limitations | how-to |
 | [adr/0010-llm-integration-inside-care.md](./adr/0010-llm-integration-inside-care.md) | understand why the LLM lives inside Care, and the extraction path back out | explanation |
+
+## ICD-10 module (Phase 2b) — the per-doc breakdown
+Embeddings-based ICD-10-CM code search, shipped **inside** Care as a sub-module of `ai`
+([ADR 0013](./adr/0013-vector-store-inside-care.md)) — knowingly deferring the extraction that
+ADR 0010 named a vector store as the trigger for. Read the spec before touching anything under
+`src/app/ai/icd10/` or `src/lib/llm-client/embeddings.ts`.
+
+| Doc | Read it when you need to… | Lens |
+|---|---|---|
+| [icd10/brainstorm.md](./icd10/brainstorm.md) | see the options weighed — placement, model/dimensions, chunking, corpus, retrieval, guards | explanation |
+| [icd10/spec.md](./icd10/spec.md) | the as-built contract, schema, chunk template, guard order, spend guard, error codes, ingest contract | reference |
+| [icd10/tasks.md](./icd10/tasks.md) | check what is done, and read the 9 as-built deviations | reference |
+| [icd10/ingestion-walkthrough.md](./icd10/ingestion-walkthrough.md) | **start here** — plain-English walk through one real code: CDC file → parsed → **exactly what text gets embedded** → numbers → index | explanation |
+| [icd10/manual-qa.md](./icd10/manual-qa.md) | see what was actually verified against real pgvector + the real provider — 27/27 curl cases, and the measured retrieval quality | how-to |
+| [adr/0013-vector-store-inside-care.md](./adr/0013-vector-store-inside-care.md) | understand why pgvector lives in Care, the ~520 MiB cost, and the sharpened extraction trigger | explanation |
+| [adr/0014-icd10-cm-source-and-lay-term-gap.md](./adr/0014-icd10-cm-source-and-lay-term-gap.md) | understand why ICD-10-CM (not WHO ICD-10), and the **measured** lay-synonym gap | explanation |
 | [adr/0011-no-raw-complaint-text-at-rest.md](./adr/0011-no-raw-complaint-text-at-rest.md) | understand why only `input_sha256` + `input_chars` persist — and what that costs when a parse goes wrong | explanation |
 | [adr/0012-token-budget-reserve-reconcile.md](./adr/0012-token-budget-reserve-reconcile.md) | understand why spend is capped in tokens by reserve→reconcile, not by a request count or a post-hoc counter | explanation |
 

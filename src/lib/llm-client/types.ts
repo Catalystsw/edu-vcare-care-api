@@ -56,6 +56,19 @@ export type LlmCallOutcome =
       latencyMs: number;
     };
 
+// One embeddings call (docs/icd10/spec.md §4). `vectors` is IN INPUT ORDER — re-sorted from the
+// provider's per-item `index`, never trusted to arrive ordered, because a permuted batch attaches
+// every vector to the wrong ICD-10 code.
+//
+// Only `totalTokens` is carried: unlike a chat call there is no output-token dimension to an
+// embedding, so input/output/total would be the same number written three times.
+export interface EmbedOutcome {
+  vectors: number[][];
+  usage: {totalTokens: number};
+  model: string;
+  latencyMs: number;
+}
+
 export type BreakerState = 'closed' | 'open' | 'half_open';
 
 // Read-only breaker view for the runbook + logs. Never part of /api/health: AI availability is not

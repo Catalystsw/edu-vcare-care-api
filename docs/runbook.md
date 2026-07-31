@@ -18,14 +18,16 @@ Operational doc for on-call. Task-oriented; assumes the service is deployed (or 
 |---|---|
 | Health check | `GET /api/health` (Postgres + Redis fatal; Identity reachability non-fatal) |
 | Hot-path SLO | doctor search < 400ms; two-week slot computation < 300ms |
-| DB requirement | PostgreSQL with the **`btree_gist`** extension (overlap exclusion constraint) |
+| DB requirement | PostgreSQL with **`btree_gist`** (overlap exclusion) **and `pgvector` ≥ 0.7** (ICD-10 `halfvec` embeddings) — use the `pgvector/pgvector:pg16` image |
 | Alert channel | `#alerts-care` |
 | Upstream | Identity (`../vcare-identity-api`) via `/internal/users` — service-token flow |
 | Upstream (Phase-2a) | OpenAI Responses API — **only** for `/api/ai/*`; kill-switched, never probed by health (§6) |
+| Upstream (Phase-2b) | OpenAI Embeddings API — **only** for `/api/ai/icd10/*`; separately kill-switched, never probed by health (§7) |
 | Scheduled job | `purge:ai` — daily 03:15 UTC, the 30-day `ai_inferences` retention window (§6.5) |
+| One-time job | `ingest:icd10` — loads the ICD-10-CM catalog; re-run per CDC fiscal year (§7.2) |
 
 ## 1. Run locally
-Prereqs: Node 20+, PostgreSQL 16 (**`btree_gist` available**), Redis 7, and a reachable Identity for
+Prereqs: Node 20+, PostgreSQL 16 (**`btree_gist` and `pgvector` available** — `pgvector/pgvector:pg16`), Redis 7, and a reachable Identity for
 hydration/verification (search still works degraded without it).
 
 ```bash
@@ -237,3 +239,102 @@ To upgrade (documented path: **`gpt-5.5`** if parse quality proves insufficient)
 | `422 AiRefused` | the model declined, or the provider content-filtered | an outcome, not an error to fix. The refusal text is discarded by design |
 | `500 AuditWriteFailed` on a parse | the audit write in the persist transaction failed | treat as an incident like `AuditWriteFailing` — nothing committed, and no unaudited AI output was returned |
 | Cache-hit rate looks like zero in the logs | a **known logging gap** as of commit `fafdeac`, not a cache failure | a cache hit writes its row and audit entry but returns before the `AI complaint parsed` log line, and that line hard-codes `cached: false` (QA: 28 rows, 9 log lines). Answer it from `ai_inferences.output->>'cached'`, which is always correct. A review fix for this is in flight — re-check the log stream before assuming the gap is still there |
+
+---
+
+## 7. ICD-10 (Phase-2b) — embeddings + semantic search
+
+`GET /api/ai/icd10/search` (doctor + admin). Advisory coding suggestions — **nothing here writes to a
+medical record**, and no Care core path depends on it. Module: `src/app/ai/icd10/`; provider seam:
+`src/lib/llm-client/embeddings.ts`. See [icd10/spec.md](./icd10/spec.md),
+[ADR 0013](./adr/0013-vector-store-inside-care.md).
+
+### 7.1 Kill switch and boot requirements
+
+`ICD10_SEARCH_ENABLED=false` (the **default**) returns `503 Icd10SearchDisabled` and performs **zero
+I/O** — no Redis, no DB, no provider call. It is **independent of `AI_ENABLED`**: either surface can
+be turned off without the other.
+
+`OPENAI_KEY` is required when **either** `AI_ENABLED` or `ICD10_SEARCH_ENABLED` is true; a blank key
+with either on **refuses to boot**, deliberately.
+
+**Postgres must ship pgvector.** `docker-compose.yml` and CI both use `pgvector/pgvector:pg16`. On a
+plain `postgres:16` the migration fails at `CREATE EXTENSION vector` — loudly, before any table
+exists. `halfvec` needs pgvector ≥ 0.7.
+
+### 7.2 The catalog and the ingest job
+
+```bash
+npm run ingest:icd10 -- --dry-run            # parse + report only; no writes, no provider calls
+npm run ingest:icd10                         # full load: ~98k rows, ~13 min, ~$0.28
+npm run ingest:icd10 -- --limit=500          # smoke test
+npm run ingest:icd10 -- --year=2027          # a new CDC fiscal-year release
+```
+
+- **Run it BEFORE enabling the endpoint** — the kill switch deliberately does not gate ingestion.
+- **Raise the timeout and lower the batch for the full run.** The 10s default
+  `OPENAI_EMBEDDING_TIMEOUT_MS` is tuned for a single-query request, not a 512-input batch. A real
+  run aborted at 15,360/98,186 with `APIConnectionTimeoutError` before this was tuned:
+
+  ```bash
+  OPENAI_EMBEDDING_TIMEOUT_MS=60000 npm run ingest:icd10 -- --batch=256
+  ```
+
+  The script now retries a failed batch 4× with linear backoff, so transient flakiness no longer
+  ends a 15-minute job. The retry lives in the **script**, not in `EmbeddingsClient` — the
+  request path stays single-attempt on purpose (a cache miss there is cheap; latency is not).
+- **It is resumable and re-runnable.** `chunk_sha256` decides what needs re-embedding, so a crash at
+  80% costs the remaining 20%, and a yearly refresh costs cents rather than the full price.
+- It **bypasses the per-user spend guard** (there is no user) and reports tokens + estimated cost.
+- Downloads are cached in `.icd10-cache/` (gitignored) and checksum-verified.
+
+Verify a load:
+
+```sql
+SELECT count(*) FILTER (WHERE embedding IS NOT NULL) AS embedded,
+       count(*) AS total, max(release_year) AS year
+  FROM icd10_codes;              -- expect 98186 / 98186 / 2026
+```
+
+### 7.3 Alerts → actions
+
+| Symptom | Meaning | Action |
+|---|---|---|
+| `503 Icd10CatalogEmpty` | the ingest job has never completed | **run `npm run ingest:icd10`** (§7.2). This is a distinct code from a provider outage precisely so it routes here |
+| `503 Icd10SearchDisabled` | kill switch off (the default) | intended unless someone expected it on — check `ICD10_SEARCH_ENABLED` |
+| `503 Icd10SearchUnavailable` | provider down/timeout/rate-limited, or the breaker is open | provider-side; **exact-code lookups still work** throughout. The breaker is separate from the complaint-parse one, so `/ai/complaint-parses` may be fine |
+| `503 Icd10SpendGuardUnavailable` | Redis unreachable at reserve | fail-closed by design (ADR 0012). Fix Redis; do not "temporarily" bypass the guard |
+| `503 Icd10GlobalTokenBudgetExceeded` | platform daily embedding cap | investigate spend before raising `EMBEDDINGS_GLOBAL_DAILY_TOKEN_BUDGET` |
+| `429 Icd10DailyTokenBudgetExceeded` | one caller's daily quota | carries `Retry-After` to UTC midnight. A doctor legitimately hitting 5,000 tokens/day is unusual — check for a script |
+| `502 Icd10EmbeddingInvalid` | the provider returned a wrong-width or non-finite vector | check `OPENAI_EMBEDDING_DIMENSIONS` (must be **1536**, matching the `halfvec(1536)` column) |
+| Search latency > 400 ms | the query cache is cold or Redis is degraded | the embedding round-trip (~150–300 ms) dominates; kNN is ~5–10 ms. The 24h cache is load-bearing, not an optimization |
+| Sparse or EMPTY billable results **while an ingest is running** | expected, transient. The ingest NULLs every embedding during upsert and refills in id order, and an HNSW scan under heavy concurrent `UPDATE` can under-return. Observed live: `q=diabetes` returned 0 billable hits while `includeHeaders=true` (which cannot use the partial index) returned 25 | do not judge relevance during an ingest. Re-check once `SELECT count(*) FILTER (WHERE embedding IS NOT NULL)` equals the row count |
+| Results are plausible but consistently WRONG (right chapter, wrong code; nonsense top hits) | **the HNSW graph is degraded** — most likely a bulk load without a `REINDEX`. `EXPLAIN` will still show a healthy Index Scan, so it is invisible from the plan | compare against brute force: `SELECT code, 1-(embedding <=> $1) s FROM icd10_codes WHERE is_billable ORDER BY 2 DESC LIMIT 5`. If it disagrees with the indexed query, run `REINDEX INDEX idx_icd10_codes_embedding_billable;` (~50s) |
+| The right code is missing but a near-neighbour is present | `ef_search` too low for this corpus | raise `ICD10_HNSW_EF_SEARCH` (default 200; pgvector's own default of 40 measurably drops answers) |
+| Results look plausible but wrong across the board | the model or dimensions changed without a re-ingest | **the cache key includes model+dimensions**, so the cache is safe — but the stored vectors are not. Re-run the ingest after any model change |
+
+### 7.4 Changing the embedding model
+
+Changing `OPENAI_EMBEDDING_MODEL` or `OPENAI_EMBEDDING_DIMENSIONS` **invalidates every stored
+vector**. The failure mode is silent: every query still returns ten confident-looking results, drawn
+from a different vector space. To change it: update the env, then force a full re-embed —
+
+```sql
+UPDATE icd10_codes
+   SET embedding = NULL, embedding_model = NULL,
+       embedding_dimensions = NULL, embedded_at = NULL;
+```
+
+— then re-run `npm run ingest:icd10`. Note the migration hard-codes `halfvec(1536)`, so a different
+dimension count also needs a migration.
+
+### 7.5 Known limitation — lay language is not in the source data
+
+`"heart attack"` appears **0 times** in the CDC alphabetic index and **0 times** in the order file;
+published synonyms cover only ~7% (inclusion terms) and ~21% (index trails) of codes. The lay →
+clinical bridge rests entirely on `text-embedding-3-large`'s own knowledge and is **not validated**
+([ADR 0014](./adr/0014-icd10-cm-source-and-lay-term-gap.md)).
+
+If doctors report that plain-language queries miss, that is this limitation — not a bug in the
+ranking. `ICD10_MIN_SCORE` (default `0.30`) is an untuned starting value; the remedies, in order, are
+tuning it, then a curated lay-term lexicon, then a `pg_trgm` hybrid arm.

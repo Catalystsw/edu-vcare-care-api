@@ -21,6 +21,11 @@ const ALLOWED_AI_IMPORTERS = new Set([
 const ALLOWED_LLM_IMPORTERS = new Set([
   path.join(SRC, 'lib/di/container.ts'),
   path.join(SRC, 'app/ai/service/ai.service.ts'),
+  // Phase 2b (ADR 0013): the icd10 sub-module's search service is the second — and, by this
+  // assertion, the LAST — legitimate consumer of the provider seam. It is inside `app/ai`, so it
+  // adds no new dependency edge into Care core; the point of listing it explicitly is that a THIRD
+  // consumer appearing anywhere still fails this test.
+  path.join(SRC, 'app/ai/icd10/service/icd10-search.service.ts'),
 ]);
 
 function tsFilesUnder(dir: string): string[] {
@@ -86,12 +91,19 @@ describe('architecture — nothing in Care core depends on the ai module (case 3
     expect(offenders).toEqual([]);
   });
 
-  it('should import the `openai` SDK in exactly ONE file — the provider seam', () => {
+  // ADR 0010's binding constraint is that ONE FOLDER imports the SDK — `src/lib/llm-client/`.
+  // Phase 2b added a second file INSIDE that folder (embeddings.ts) rather than a second folder,
+  // precisely so this invariant stays literally true.
+  it('should import the `openai` SDK only inside the lib/llm-client provider seam', () => {
     const importers = [...tsFilesUnder(path.join(SRC, 'app')), ...tsFilesUnder(path.join(SRC, 'lib'))]
       .filter((file) => /(?:from|require\()\s*['"]openai['"]/.test(readFileSync(file, 'utf8')))
-      .map((file) => path.relative(SRC, file));
+      .map((file) => path.relative(SRC, file))
+      .sort();
 
-    expect(importers).toEqual(['lib/llm-client/llm-client.ts']);
+    expect(importers).toEqual(['lib/llm-client/embeddings.ts', 'lib/llm-client/llm-client.ts']);
+    for (const importer of importers) {
+      expect(path.dirname(importer)).toBe('lib/llm-client');
+    }
   });
 
   it('should have NO module other than ai referencing the AI_SERVICE / AI_SPEND_GUARD tokens', () => {
@@ -125,15 +137,21 @@ describe('architecture — nothing in Care core depends on the ai module (case 3
     }
   });
 
-  it('should write to exactly one table from the ai module: ai_inferences (+ audit via the service)', () => {
+  // The ai module owns exactly two tables and touches no other. `icd10_codes` (Phase 2b) is a
+  // PUBLIC REFERENCE catalog, not clinical or patient data, and is read-only on the request path —
+  // its sole writer is scripts/ingest-icd10.ts, an operator job outside the scanned roots.
+  //
+  // NOTE the character class includes digits: it previously did not, so `icd10_codes` matched as
+  // the table `icd` — an assertion that would have silently stopped catching a real new table.
+  it('should touch exactly two tables from the ai module: ai_inferences and icd10_codes', () => {
     const tables = new Set<string>();
     for (const file of tsFilesUnder(path.join(SRC, 'app', 'ai'))) {
       const source = readFileSync(file, 'utf8');
-      for (const match of source.matchAll(/conn\(['"]([a-z_]+)['"]\)|FROM\s+([a-z_]+)/g)) {
+      for (const match of source.matchAll(/conn\(['"]([a-z0-9_]+)['"]\)|FROM\s+([a-z0-9_]+)/g)) {
         const table = match[1] ?? match[2];
         if (table) tables.add(table);
       }
     }
-    expect([...tables]).toEqual(['ai_inferences']);
+    expect([...tables].sort()).toEqual(['ai_inferences', 'icd10_codes']);
   });
 });

@@ -46,6 +46,13 @@ tags:
       Phase-2a LLM complaint parsing (advisory routing hints — never clinical). Patient-only,
       kill-switched (`AI_ENABLED`), token-budgeted, and circuit-broken; no other Care path depends
       on it. See docs/adr/0010-llm-integration-inside-care.md.
+  - name: icd10
+    description: >
+      Phase-2b ICD-10-CM semantic search (advisory coding suggestions — never clinical). Doctor and
+      admin only, kill-switched (`ICD10_SEARCH_ENABLED`), token-budgeted and circuit-broken
+      independently of the `ai` surface. Retrieval only: no LLM, no RAG, no tool calling. Results are
+      suggestions — the assigned doctor sets `diagnosis_code` by hand. See
+      docs/adr/0013-vector-store-inside-care.md.
   - name: internal
     description: Service-to-service endpoints (service token only)
   - name: ops
@@ -1267,6 +1274,77 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
 
+  # ─────────────────────────────── icd10 ─────────────────────────────────────
+  /ai/icd10/search:
+    get:
+      tags: [icd10]
+      summary: Search ICD-10-CM codes by meaning or by code (doctor/admin)
+      description: >
+        Ranked, ADVISORY ICD-10-CM suggestions. Nothing here is written to a medical record — the
+        assigned doctor sets `diagnosis_code` themselves, and there is no foreign key between
+        `medical_records` and the catalog.
+
+
+        Two modes, reported in `mode`. A query matching the ICD-10 code shape (`I21.9`, `i219`,
+        `I21`) is answered by an exact indexed lookup plus its assignable children — zero tokens, no
+        provider call, and it keeps working during a provider outage. Anything else is embedded
+        (24h-cached) and matched by cosine similarity, dropping results below `ICD10_MIN_SCORE`.
+
+
+        A code-shaped query with no match returns an empty `exact_code` result rather than falling
+        back to semantic search. Non-billable category headers are excluded unless
+        `includeHeaders=true`. The query text is never logged or persisted.
+      operationId: searchIcd10Codes
+      parameters:
+        - name: q
+          in: query
+          required: true
+          description: Free-text diagnosis phrasing, or a bare ICD-10 code.
+          schema: { type: string, minLength: 2, maxLength: 200 }
+          example: heart attack
+        - name: limit
+          in: query
+          description: Clamped server-side to `ICD10_MAX_LIMIT` (default 25).
+          schema: { type: integer, minimum: 1, maximum: 100, default: 25 }
+        - name: includeHeaders
+          in: query
+          description: Include non-billable category headers. Off by default.
+          schema: { type: boolean, default: false }
+      responses:
+        '200':
+          description: Ranked advisory suggestions
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Icd10SearchResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429':
+          description: >
+            `TooManyRequests` (admission RPM) or `Icd10DailyTokenBudgetExceeded` (the caller's daily
+            embedding quota). Both carry `Retry-After`.
+          headers:
+            Retry-After:
+              schema: { type: integer }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '502':
+          description: '`Icd10EmbeddingInvalid` — the provider returned an unusable vector.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '503':
+          description: >
+            `Icd10SearchDisabled` (kill switch off) · `Icd10CatalogEmpty` (the ingest job has never
+            completed — run `npm run ingest:icd10`) · `Icd10SearchUnavailable` (provider down or
+            circuit breaker open) · `Icd10SpendGuardUnavailable` (Redis unreachable; fails closed) ·
+            `Icd10GlobalTokenBudgetExceeded` (platform daily cap).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
   # ─────────────────────────────── internal ──────────────────────────────────
   /internal/doctors/{userId}/summary:
     get:
@@ -2149,6 +2227,65 @@ components:
           type: array
           items: { $ref: '#/components/schemas/AiInference' }
         meta: { $ref: '#/components/schemas/PageMeta' }
+
+    # ── icd10 ──
+    Icd10Code:
+      description: >
+        One ICD-10-CM FY2026 entry with the similarity that surfaced it. Public reference data —
+        never clinical, never patient data. ADVISORY: the assigned doctor sets `diagnosis_code`.
+      type: object
+      properties:
+        code:
+          type: string
+          description: The dotted published form — the public identifier of the entry.
+          example: I21.9
+        description: { type: string, example: Acute myocardial infarction, unspecified }
+        shortDescription:
+          type: string
+          nullable: true
+          description: 60-char billing abbreviation. Returned, but never embedded.
+        isBillable:
+          type: boolean
+          description: False for a category header, which must not be assigned to a record.
+        chapter: { type: string, nullable: true }
+        section: { type: string, nullable: true }
+        sectionId: { type: string, nullable: true, example: I20-I25 }
+        parentCode: { type: string, nullable: true, example: I21 }
+        inclusionTerms:
+          type: array
+          description: Published clinical synonyms. Frequently empty (only ~7% of entries carry one).
+          items: { type: string }
+        score:
+          type: number
+          format: float
+          description: >
+            Cosine SIMILARITY in [0,1] (not a distance), rounded to 4 dp. Always 1 on the
+            `exact_code` path.
+          example: 0.8712
+      required: [code, description, isBillable, inclusionTerms, score]
+
+    Icd10SearchResponse:
+      type: object
+      properties:
+        success: { type: boolean, enum: [true] }
+        data:
+          type: object
+          properties:
+            query:
+              type: string
+              description: The normalized query, echoed back.
+            mode:
+              type: string
+              enum: [exact_code, semantic]
+              description: >
+                How the results were produced. `exact_code` is a deterministic lookup — right or
+                empty. `semantic` is a ranked suggestion that can be confidently wrong. Surfaced so
+                a client can present the two honestly.
+            count: { type: integer }
+            results:
+              type: array
+              items: { $ref: '#/components/schemas/Icd10Code' }
+          required: [query, mode, count, results]
 
     # ── internal ──
     InternalDoctorSummary:

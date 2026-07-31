@@ -53,6 +53,41 @@ and an unrelated phrase ("hit by a car", about a neighbour's dog) escalated a co
 `emergency`. Escalation today is **flag + audit + a `warn` log** — there is no notification service,
 so **no human is automatically paged**.
 
+### 1.1a Amendment (2026-07-31, second pass) — Phase 2b also shipped inside Care
+
+> The §1.2 table below previously listed **ICD-10 suggestion** as *"deferred — needs a vector
+> store"*, and §"The extraction path" in [ADR 0010](../adr/0010-llm-integration-inside-care.md) named
+> a vector store as **the trigger to extract**. **That trigger has now fired and was knowingly not
+> acted on** — see [ADR 0013](../adr/0013-vector-store-inside-care.md).
+
+Phase 2b ships `src/app/ai/icd10/` plus `src/lib/llm-client/embeddings.ts` and one table,
+`icd10_codes` (98,186 ICD-10-CM FY2026 entries, `halfvec(1536)`, partial HNSW). It exposes one
+doctor/admin endpoint, `GET /ai/icd10/search`.
+
+Why it still does not change Care's shape:
+
+- **Retrieval only** — no LLM at request time, no RAG answering, no tool calling.
+- **Advisory only** — no AI output reaches a `medical_records` clinical field, there is **no FK**
+  between `medical_records` and `icd10_codes`, and `records` does **not** call the module.
+- **The provider seam did not widen** — `embeddings.ts` is in the *same folder* as `llm-client.ts`,
+  so ADR 0010's one-folder-imports-`openai` invariant stays literally true (and the architectural
+  test now asserts the directory, not just the file list).
+- **Its own kill switch, budget and breaker** (`ICD10_SEARCH_ENABLED`, `EMBEDDINGS_*`), independent
+  of `AI_ENABLED` — either surface can be turned off alone.
+- **No new data at rest** — the doctor's query is never persisted, logged, or used as a cache key
+  ([ADR 0011](../adr/0011-no-raw-complaint-text-at-rest.md), extended).
+
+The honest costs, stated rather than glossed: Care's database grows by **~520 MiB**, its Postgres now
+requires the **pgvector image**, and **ADR 0010's stated extraction trigger has fired once without
+being acted on** — each deferral makes the next easier. The sharpened trigger is now a capability
+needing Care's **own** data in the vector store (help RAG over `help_articles`, pre-consult
+summarization) or tool calling with real state changes.
+
+**Known limitation** ([ADR 0014](../adr/0014-icd10-cm-source-and-lay-term-gap.md)): lay synonyms are
+**not in the CDC source** — `"heart attack"` appears 0 times in the alphabetic index and 0 times in
+the order file. The lay → clinical bridge rests entirely on the embedding model and is
+**unvalidated** until the eval set runs.
+
 ### 1.2 Still deferred (and why the separate-service reasoning stands)
 
 The remaining PRD §12 capabilities are **not** built, and each needs a substrate Care deliberately
@@ -67,7 +102,7 @@ symptoms escalate to a human.
 |---|---|---|---|
 | Complaint parsing | structure a patient's free-text complaint | **shipped in Care (Phase 2a)** — advisory routing hint only, never a clinical artifact | server-authored advisory; escalate-only red-flag backstop (English-only, unvalidated); no booking coupling |
 | Pre-consult summary | summarize history for the doctor before the session | deferred — a second surface | draft; never overwrites the record |
-| ICD-10 suggestion | embeddings-based diagnosis-code suggestions | deferred — needs a vector store | suggestion only; the assigned doctor sets `diagnosis_code` |
+| ICD-10 suggestion | embeddings-based diagnosis-code suggestions | **shipped in Care (Phase 2b)** — advisory search only, no LLM/RAG/tool calling | suggestion only; the assigned doctor sets `diagnosis_code`; no FK, no `records → ai` edge |
 | Help RAG | retrieval-augmented answers over `help_articles` | deferred — needs a retrieval layer | non-clinical; cites source articles |
 | Booking agent | conversational discovery→booking | deferred — needs tool definitions + a guard review | uses the same public API + guards; no privileged path |
 

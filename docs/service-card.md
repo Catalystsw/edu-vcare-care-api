@@ -23,7 +23,7 @@ sync_to_hub: catalog/care-service.card.md
 | **Status** | active |
 | **Tier** | 1 (sync, critical path — search/booking hot paths) |
 | **Runtime** | Node.js + TypeScript, Express v5; deployed on AWS ECS Fargate behind an ALB (autoscaled on request/concurrency) |
-| **Datastore** | PostgreSQL Multi-AZ (own schema, `btree_gist` overlap exclusion) + read replica, Redis (idempotency, cached availability, profile hydration, **AI token budgets / content-hash cache / breaker mirror**), object storage (S3) for files |
+| **Datastore** | PostgreSQL Multi-AZ (own schema, `btree_gist` overlap exclusion, **`pgvector` for ICD-10 embeddings — requires the `pgvector/pgvector:pg16` image**) + read replica, Redis (idempotency, cached availability, profile hydration, **AI token budgets / content-hash cache / breaker mirror**), object storage (S3) for files |
 | **Scale target** | ~3,000 doctors · ~3,000 bookings/day · ~300 peak concurrent consultations — read/query-bound (see [architecture/capacity.md](./architecture/capacity.md)) |
 
 ## Responsibilities
@@ -49,6 +49,10 @@ Profiles & credentials: `doctor_profiles`, `verification_documents`, `patient_pr
 Catalog & schedule: `specialties`, `doctor_specialties`, `working_hours`, `schedule_exceptions`,
 `consultation_types`. Consultations & clinical: `consultations`, `medical_records`,
 `medical_record_amendments`, `record_attachments`. Content & audit: `help_articles`, `audit_logs`.
+ICD-10 (Phase 2b): `icd10_codes` — the ICD-10-CM FY2026 **public reference catalog** (98,186 entries)
+plus one `halfvec(1536)` embedding each. Never clinical, never patient data; written only by
+`npm run ingest:icd10`. **No FK to `medical_records`** — suggestions are advisory.
+
 AI (Phase 2a): `ai_inferences` — a spend-and-outcome record, **hard-deleted after 30 days**, holding
 **no raw complaint text** (only `input_sha256` + `input_chars`; ADR 0011). See
 [architecture/data-model.md](./architecture/data-model.md).
@@ -70,6 +74,7 @@ Full contract in [`contracts/openapi.yaml`](../contracts/openapi.yaml) (the sour
 | **Help** | `GET /help-articles` · `GET /help-articles/{id}` (public) · `POST /help-articles` · `PATCH /help-articles/{id}` · `DELETE /help-articles/{id}` (admin) |
 | **Audit** | `GET /audit-logs` (admin) |
 | **AI (Phase-2a)** | `POST /ai/complaint-parses` · `GET /ai/inferences` (patient-only; advisory, never clinical) |
+| **ICD-10 (Phase-2b)** | `GET /ai/icd10/search` (doctor/admin; advisory coding suggestions, never clinical) |
 | **Internal (S2S)** | `GET /internal/doctors/{userId}/summary` (service-token only) |
 | **Health** | `GET /api/health` (DB + Redis) |
 
@@ -85,6 +90,7 @@ All Identity calls use a short-lived scoped **service token**, 2s timeout + retr
 propagate `correlationId`. JWTs are validated locally against Identity's shared **public key**.
 The OpenAI call is **not** a service-token call and carries no user identity — only `sha256(userId)`
 as an abuse signal; the SDK is confined to `src/lib/llm-client/`.
+| API (write) | **OpenAI Embeddings API** — `POST {OPENAI_BASE_URL}/embeddings` (Phase-2b) | one query embedding per uncached ICD-10 search, and the one-time catalog ingest | **degrade visibly** — `503 Icd10SearchDisabled`/`Icd10SearchUnavailable`; separate kill switch (`ICD10_SEARCH_ENABLED`), separate token budget (fail-closed), own circuit breaker, 24h query cache. Exact-code lookups keep working while it is down. **No core path depends on it** and `/api/health` never probes it |
 
 ## Emits
 | Event | When |

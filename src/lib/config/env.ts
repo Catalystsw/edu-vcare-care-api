@@ -75,13 +75,64 @@ const schema = z.object({
   AI_USER_DAILY_TOKEN_BUDGET: z.coerce.number().int().positive().default(20_000),
   AI_GLOBAL_DAILY_TOKEN_BUDGET: z.coerce.number().int().positive().default(1_000_000),
   AI_RETENTION_DAYS: z.coerce.number().int().positive().max(365).default(30),
+
+  // ── OpenAI embeddings (Phase-2b ICD-10 search; ADR 0013, icd10 spec §14) ───
+  // Shares OPENAI_KEY and OPENAI_BASE_URL with the Phase-2a chat model — same account, same
+  // provider — but every OTHER knob is separate, because the two calls have completely
+  // different shapes, latencies and cost profiles. A shared timeout would tune one badly.
+  //
+  // PINNED, never a floating alias: re-embedding 98k rows under a silently-changed model would
+  // put two incompatible vector spaces in one index, and the resulting ranking damage is
+  // invisible — every query still returns ten plausible-looking codes.
+  OPENAI_EMBEDDING_MODEL: z.string().min(1).default('text-embedding-3-large'),
+  // MUST equal the `halfvec(N)` width in 20260731000000_create_icd10_codes.ts. 3-large natively
+  // emits 3072 and is Matryoshka-truncated to 1536 via the API's `dimensions` param — which keeps
+  // pgvector's plain-`vector` HNSW ceiling (2000) in reach and halves storage again under halfvec.
+  // `.max(2000)` is that ceiling, encoded so a future edit cannot quietly exceed it.
+  OPENAI_EMBEDDING_DIMENSIONS: z.coerce.number().int().positive().max(2000).default(1536),
+  OPENAI_EMBEDDING_TIMEOUT_MS: z.coerce.number().int().positive().default(10_000),
+  // Observability ONLY — the estimated-cost log field and the ingest script's summary. NEVER used
+  // for enforcement (ADR 0012 enforces TOKENS). `0` means "cost estimation off", the safe default;
+  // the real figure is a PLACEHOLDER until an operator sets it, exactly as §14.2 does for chat.
+  OPENAI_EMBEDDING_PRICE_PER_1M: z.coerce.number().nonnegative().default(0),
+
+  // ── ICD-10 search guards (icd10 spec §14) ──────────────────────────────────
+  // Its OWN kill switch, deliberately independent of AI_ENABLED (ADR 0013): complaint parsing is
+  // patient-facing and advisory, code search is doctor-facing and workflow-critical, and an
+  // incident in one must not force the other off. Defaults to OFF so no deployment spends by
+  // accident — and because with an un-ingested catalog the endpoint has nothing to serve anyway.
+  ICD10_SEARCH_ENABLED: z
+    .enum(['true', 'false'])
+    .default('false')
+    .transform((v) => v === 'true'),
+  // Higher than AI_USER_RPM (6): a doctor coding a record types several queries in a row, and the
+  // exact-code path plus the query cache mean most of them never reach the provider at all.
+  ICD10_SEARCH_USER_RPM: z.coerce.number().int().positive().default(30),
+  ICD10_SEARCH_IP_RPM: z.coerce.number().int().positive().default(120),
+  // A query embedding is ~10-30 tokens, so these budgets are small on purpose: 5k/day is a few
+  // hundred uncached searches per doctor, and anything far above that is a script, not a clinician.
+  EMBEDDINGS_USER_DAILY_TOKEN_BUDGET: z.coerce.number().int().positive().default(5_000),
+  EMBEDDINGS_GLOBAL_DAILY_TOKEN_BUDGET: z.coerce.number().int().positive().default(200_000),
+  // Cosine-similarity floor. Below this the "match" is noise: with ~98k codes SOMETHING is always
+  // nearest, so without a floor an unrelated query returns ten confident-looking wrong codes —
+  // the worst failure mode for a coding aid, because it is indistinguishable from a good result.
+  // Returning nothing is the honest answer, and 0.30 is a starting value the eval set will tune.
+  ICD10_MIN_SCORE: z.coerce.number().min(0).max(1).default(0.3),
+  ICD10_MAX_LIMIT: z.coerce.number().int().positive().max(100).default(25),
+  // HNSW is an APPROXIMATE index; pgvector's default ef_search (40) measurably drops correct
+  // answers on this corpus — `stroke`'s true nearest neighbour I63.9 was simply never visited.
+  // Higher values cost latency roughly linearly while recall saturates. Applied per query with
+  // `SET LOCAL`, so it never leaks across pooled connections.
+  ICD10_HNSW_EF_SEARCH: z.coerce.number().int().min(1).max(1000).default(200),
 }).superRefine((v, ctx) => {
-  // Required-when-enabled: only the SECRET is conditional (the model has a pinned default).
-  if (v.AI_ENABLED === true && !v.OPENAI_KEY) {
+  // Required-when-enabled: only the SECRET is conditional (both models have pinned defaults).
+  // EITHER AI surface being on requires the key — they share one credential, so a deployment that
+  // enables only ICD-10 search must still fail loudly at boot without it.
+  if ((v.AI_ENABLED === true || v.ICD10_SEARCH_ENABLED === true) && !v.OPENAI_KEY) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
       path: ['OPENAI_KEY'],
-      message: 'required when AI_ENABLED=true',
+      message: 'required when AI_ENABLED=true or ICD10_SEARCH_ENABLED=true',
     });
   }
 });
@@ -148,5 +199,24 @@ export const env = {
     userDailyTokenBudget: parsed.AI_USER_DAILY_TOKEN_BUDGET,
     globalDailyTokenBudget: parsed.AI_GLOBAL_DAILY_TOKEN_BUDGET,
     retentionDays: parsed.AI_RETENTION_DAYS,
+  },
+  // Embeddings provider config for lib/llm-client/embeddings.ts (the ONLY consumer). Reuses
+  // `openai.key`/`openai.baseUrl` above — one account, one credential — and owns everything else.
+  embeddings: {
+    model: parsed.OPENAI_EMBEDDING_MODEL,
+    dimensions: parsed.OPENAI_EMBEDDING_DIMENSIONS,
+    timeoutMs: parsed.OPENAI_EMBEDDING_TIMEOUT_MS,
+    pricePer1m: parsed.OPENAI_EMBEDDING_PRICE_PER_1M,
+    userDailyTokenBudget: parsed.EMBEDDINGS_USER_DAILY_TOKEN_BUDGET,
+    globalDailyTokenBudget: parsed.EMBEDDINGS_GLOBAL_DAILY_TOKEN_BUDGET,
+  },
+  // ICD-10 search guards (own kill switch, admission RPM, ranking floor, page ceiling).
+  icd10: {
+    enabled: parsed.ICD10_SEARCH_ENABLED,
+    userRpm: parsed.ICD10_SEARCH_USER_RPM,
+    ipRpm: parsed.ICD10_SEARCH_IP_RPM,
+    minScore: parsed.ICD10_MIN_SCORE,
+    maxLimit: parsed.ICD10_MAX_LIMIT,
+    hnswEfSearch: parsed.ICD10_HNSW_EF_SEARCH,
   },
 } as const;
