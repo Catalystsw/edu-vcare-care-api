@@ -2,6 +2,7 @@ import {createHash} from 'node:crypto';
 import {
   COMPLAINT_BEGIN_SENTINEL,
   COMPLAINT_END_SENTINEL,
+  isMajorityNonAscii,
   normalizeComplaintText,
 } from '../../../src/pkg/utils/string';
 
@@ -108,5 +109,38 @@ describe('normalizeComplaintText (ai spec §6.1)', () => {
       const raw = `chest${ZWSP}${ZWSP}pain${RLO} for  two days `;
       expect(normalizeComplaintText(raw).length).toBeLessThanOrEqual(raw.length);
     });
+  });
+});
+
+// Unit: the script probe behind the AI spend guard's worst-case reservation. It decides between two
+// tokens-per-character constants (4 for Latin, 2 for Arabic/CJK), so the only thing that matters is
+// which side of "most code points are non-ASCII" a complaint falls on. Pure — no mocks.
+describe('isMajorityNonAscii — the script probe for the token reservation', () => {
+  it('should be false for plain English text', () => {
+    expect(isMajorityNonAscii('chest tightness for two days')).toBe(false);
+  });
+
+  it('should be true for an Arabic complaint', () => {
+    expect(isMajorityNonAscii('ألم في الصدر منذ يومين')).toBe(true);
+  });
+
+  it('should be true for CJK text', () => {
+    expect(isMajorityNonAscii('胸が二日間痛い')).toBe(true);
+  });
+
+  it('should be false when a mostly-ASCII string carries a few accents or emoji', () => {
+    expect(isMajorityNonAscii('fièvre and a headache for two days')).toBe(false);
+  });
+
+  it('should count CODE POINTS, so a surrogate pair is one character, not two', () => {
+    // 1 emoji (non-ASCII) + 2 ASCII ⇒ minority non-ASCII. Counting UTF-16 units would make the
+    // emoji weigh 2 and flip the answer.
+    expect(isMajorityNonAscii('\u{1F600}ab')).toBe(false);
+    expect(isMajorityNonAscii('\u{1F600}a')).toBe(false); // exactly half is NOT a majority
+    expect(isMajorityNonAscii('\u{1F600}')).toBe(true);
+  });
+
+  it('should be false for an empty string (no evidence ⇒ the Latin default)', () => {
+    expect(isMajorityNonAscii('')).toBe(false);
   });
 });

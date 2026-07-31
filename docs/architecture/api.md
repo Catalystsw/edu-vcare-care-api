@@ -4,9 +4,9 @@ owner: care-team
 service: care-service
 status: stable
 diataxis: reference
-last_verified: 2026-07-23
-tags: [architecture, api, http, reference]
-related: [system-design, security-and-privacy, scheduling-and-slots]
+last_verified: 2026-07-31
+tags: [architecture, api, http, reference, ai]
+related: [system-design, security-and-privacy, scheduling-and-slots, adr-0010]
 ---
 
 # API Reference (reference)
@@ -129,6 +129,29 @@ the source of truth** — if this page and the OpenAPI file disagree, the contra
 | Method & path | Purpose | Auth |
 |---|---|---|
 | `GET /audit-logs` | query the audit trail (no clinical content stored) | admin |
+
+## AI (Phase 2a) — `ai`
+Advisory routing hints, never clinical. Both endpoints are **`patient`-only** (a `doctor` or `admin`
+token gets `403`) and the whole surface is kill-switched by `AI_ENABLED` (default off) — see
+[ADR 0010](../adr/0010-llm-integration-inside-care.md).
+
+| Method & path | Purpose | Auth |
+|---|---|---|
+| `POST /ai/complaint-parses` | parse a free-text complaint into structured symptoms / duration / urgency / suggested specialty; returns **`200`** (a computation with a spend record, not an addressable resource — there is no GET-by-id) | patient; optional `Idempotency-Key` (**non-strict**); **audited** |
+| `GET /ai/inferences` | the caller's **own** spend-and-outcome history, cursor-paginated, fixed `created_at DESC, id DESC` (no `sortBy`) | patient; scoped query — another user's cursor yields an empty page |
+
+Beyond the usual `400/401/403`, `POST /ai/complaint-parses` has a wide failure surface, all in the
+shared envelope: `422 AiRefused` (model refusal / content filter) · `429 TooManyRequests` or
+`AiDailyTokenBudgetExceeded` (**both carry `Retry-After`** — the window remainder, or the seconds to
+UTC midnight) · `500 AuditWriteFailed` (the audit entry shares the persist transaction, so nothing
+commits and no unaudited output is returned) · `502 AiOutputInvalid` / `AiResponseIncomplete` (a
+truncated response is **never** partially parsed) · `503 AiDisabled` / `AiUnavailable` /
+`AiSpendGuardUnavailable` / `AiGlobalTokenBudgetExceeded` / `RateLimiterUnavailable` (the last two
+Redis paths **fail closed** — an endpoint that spends money must not become unmetered).
+
+`advisory` in the response is a **server-authored constant**, never model prose; `suggestedSpecialty`
+is a catalog object the specialties service returned, so a fabricated slug is structurally impossible.
+The complaint text is never stored or logged ([ADR 0011](../adr/0011-no-raw-complaint-text-at-rest.md)).
 
 ## Internal — `internal`
 | Method & path | Purpose | Auth |

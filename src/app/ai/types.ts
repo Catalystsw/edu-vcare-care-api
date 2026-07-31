@@ -41,6 +41,26 @@ export interface ResolvedComplaintParse {
   specialty: Specialty | null;
 }
 
+// The only two derivatives of the complaint allowed to travel with a row, an audit entry or a log
+// line (ADR 0011). Both describe the NORMALIZED text.
+export interface AiInputFingerprint {
+  inputSha256: string;
+  inputChars: number;
+}
+
+// The provider/spend facts one outcome log line reports (ai spec §10.3). Shared by the fresh-parse
+// and the CACHE-HIT path so `cached` is observable for both; `responseId` is absent on a hit,
+// because a hit identifies no provider call.
+export interface AiParseOutcomeSpend {
+  model: string;
+  promptVersion: string;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  latencyMs: number;
+  responseId?: string;
+}
+
 // What the service returns to the controller. The DTO derives `advisory` from the output.
 export interface ComplaintParseResult {
   inference: AiInference;

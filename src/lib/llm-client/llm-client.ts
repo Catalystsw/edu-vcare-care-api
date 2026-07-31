@@ -8,6 +8,7 @@ import {toMs} from '../../pkg/utils/time';
 import {LlmBreaker} from './breaker';
 import {
   LlmBreakerOpenError,
+  LlmError,
   llmMisconfigured,
   llmOutputInvalid,
   llmRateLimited,
@@ -74,6 +75,12 @@ export class LlmClient {
     // unreachable. Our own backoff is never granted such an extension.
     let deadline = Date.now() + env.openai.timeoutMs + RETRY_BUDGET_MS;
     let attempt = 0;
+    // Provider spend ACCUMULATED ACROSS ATTEMPTS. A retried attempt is not a free attempt: a
+    // `status:'failed'` response can report hundreds of tokens and the provider bills them, so
+    // reporting only the LAST attempt's usage would under-count real spend — the unsafe direction
+    // for the budget guarantee (ai spec rule 6, ADR 0012). Every outcome and every error thrown
+    // below carries this total, never a single attempt's.
+    let spent: LlmUsage = ZERO_USAGE;
 
     for (;;) {
       const startedAt = Date.now();
@@ -115,7 +122,7 @@ export class LlmClient {
         const decision = this.classifyThrown(err, req.correlationId);
         if (decision.kind === 'deterministic') {
           this.breaker.onNeutral();
-          throw decision.error;
+          throw withSpent(decision.error, spent);
         }
         // Availability failure. A TIMEOUT is never retried: it consumed the per-attempt deadline by
         // definition, so there is no budget left for a full second attempt (ai spec §4.4).
@@ -127,11 +134,13 @@ export class LlmClient {
           continue;
         }
         await this.breaker.onAvailabilityFailure();
-        throw decision.error;
+        throw withSpent(decision.error, spent);
       }
 
       const latencyMs = Date.now() - startedAt;
-      const usage = this.toUsage(response);
+      // Accumulate BEFORE any branch below can `continue` or throw, so no attempt's tokens are lost.
+      spent = addUsage(spent, this.toUsage(response));
+      const usage = spent;
 
       // `status === 'failed'` / an `error` object is an availability failure like a 5xx: the
       // provider accepted the request and then could not produce a response.
@@ -368,6 +377,33 @@ export class LlmClient {
     });
     return this.sdk;
   }
+}
+
+// --- Usage accumulation -------------------------------------------------------------------
+
+const ZERO_USAGE: LlmUsage = {inputTokens: 0, outputTokens: 0, totalTokens: 0};
+
+// Sum two attempts' provider-reported usage. Pure — returns a NEW object, so an outcome that has
+// already been handed out can never be mutated by a later attempt.
+function addUsage(a: LlmUsage, b: LlmUsage): LlmUsage {
+  return {
+    inputTokens: a.inputTokens + b.inputTokens,
+    outputTokens: a.outputTokens + b.outputTokens,
+    totalTokens: a.totalTokens + b.totalTokens,
+  };
+}
+
+// Attach the accumulated spend to an error raised on a LATER attempt. Without this, a first attempt
+// that reported tokens and then failed would have its spend silently dropped when the retry throws
+// — the spend guard would refund the whole reservation and the daily counter would drift down.
+// A fixed error message is preserved verbatim (no interpolation ever happens here).
+function withSpent(error: LlmError, spent: LlmUsage): LlmError {
+  if (spent.totalTokens === 0 && spent.inputTokens === 0 && spent.outputTokens === 0) return error;
+  if (error.usage) return error;
+  return new LlmError(error.code, error.statusCode, error.message, {
+    usage: spent,
+    ...(error.retryAfterMs !== undefined ? {retryAfterMs: error.retryAfterMs} : {}),
+  });
 }
 
 export {MAX_OUTPUT_CHARS, RETRY_AFTER_CAP_MS};

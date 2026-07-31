@@ -41,6 +41,11 @@ tags:
     description: Help articles
   - name: audit
     description: Audit trail
+  - name: ai
+    description: >
+      Phase-2a LLM complaint parsing (advisory routing hints — never clinical). Patient-only,
+      kill-switched (`AI_ENABLED`), token-budgeted, and circuit-broken; no other Care path depends
+      on it. See docs/adr/0010-llm-integration-inside-care.md.
   - name: internal
     description: Service-to-service endpoints (service token only)
   - name: ops
@@ -1178,6 +1183,90 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
 
+  # ─────────────────────────────── ai (Phase 2a) ─────────────────────────────
+  /ai/complaint-parses:
+    post:
+      tags: [ai]
+      summary: Parse a free-text complaint into validated structured output (advisory)
+      description: >
+        Turns a patient's free-text complaint into a validated structured routing hint (symptoms,
+        duration, urgency, suggested specialty). **Patient-only**; a `doctor` or `admin` token gets
+        403.
+
+
+        Advisory, never clinical: the result is never written to a medical record and is never a
+        booking input. The raw complaint text is **never persisted** — only `input_sha256` and
+        `input_chars` (ADR 0011). `advisory` is a server-authored constant, never model prose.
+
+
+        Spend is bounded in tokens by a reserve→reconcile guard that fails **closed** (ADR 0012):
+        a per-user daily budget breach is `429 AiDailyTokenBudgetExceeded`, the platform-wide cap is
+        `503 AiGlobalTokenBudgetExceeded`, and Redis being unreachable is `503` — never an unmetered
+        provider call. Returns `200` (not `201`): this is a computation with a spend record, not a
+        client-addressable resource — there is no GET-by-id and no `Location` header.
+      operationId: parseComplaint
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ComplaintParseRequest'
+      responses:
+        '200':
+          description: Parsed complaint (advisory routing hint)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ComplaintParseResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/UnprocessableContent' }
+        '429':
+          description: >
+            Rate limit or daily token budget exceeded. `TooManyRequests` — the per-user
+            (`AI_USER_RPM`) or per-IP (`AI_IP_RPM`) one-minute window; `Retry-After` is the seconds
+            left in that window. `AiDailyTokenBudgetExceeded` — the caller's own daily token budget;
+            `Retry-After` is the seconds to the next **UTC midnight**, when budgets reset.
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying (window remainder, or seconds to UTC midnight)
+              required: true
+              schema: { type: integer, minimum: 1 }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '502': { $ref: '#/components/responses/UpstreamError' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /ai/inferences:
+    get:
+      tags: [ai]
+      summary: The caller's own AI inference history (cursor-paginated)
+      description: >
+        The caller's own spend-and-outcome history — one row per attempt that reached the provider
+        or its content-hash cache (`succeeded`, `failed`, or `refused`). Patient-only and scoped by
+        a `WHERE requested_by_user_id = <verified JWT subject>` predicate: there is no by-id read
+        path, so a cursor pointing at another user's row simply yields an empty page. Ordering is
+        fixed `created_at DESC, id DESC` (no `sortBy`). `input_sha256` is never returned. Rows are
+        hard-deleted after `AI_RETENTION_DAYS` (default 30) by the `purge:ai` job.
+      operationId: listAiInferences
+      parameters:
+        - $ref: '#/components/parameters/cursor'
+        - $ref: '#/components/parameters/limit'
+      responses:
+        '200':
+          description: Inference page
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AiInferenceListResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
   # ─────────────────────────────── internal ──────────────────────────────────
   /internal/doctors/{userId}/summary:
     get:
@@ -1298,8 +1387,39 @@ components:
       content:
         application/json:
           schema: { $ref: '#/components/schemas/ErrorResponse' }
+    UnprocessableContent:
+      description: >
+        The request was well-formed but could not be processed. `AiRefused` — the model declined the
+        request or the provider content-filtered the response; the provider's refusal text is
+        discarded and never returned.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
     UpstreamError:
-      description: A required upstream (Identity) call failed
+      description: >
+        A required upstream (Identity or the LLM provider) call failed. For `/ai/*`:
+        `AiOutputInvalid` — the model's JSON was oversize, malformed, carried a prototype-pollution
+        key, was not an object, or failed the output DTO/enum/bounds; `AiResponseIncomplete` — the
+        response was truncated (a partial parse is never stored or returned).
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+    ServiceUnavailable:
+      description: >
+        A dependency this endpoint refuses to run without is unavailable, or a service-side cap was
+        reached. For `/ai/*`: `AiDisabled` (the `AI_ENABLED` kill switch), `AiUnavailable` (provider
+        down/timeout/config error, or the circuit breaker open), `AiSpendGuardUnavailable` and
+        `RateLimiterUnavailable` (Redis unreachable — both **fail closed**), and
+        `AiGlobalTokenBudgetExceeded` (the platform-wide daily token cap; a service-side condition,
+        not the caller's fault).
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+    InternalError:
+      description: >
+        An unexpected server error. For `/ai/complaint-parses` the one documented case is
+        `AuditWriteFailed` — the audit entry shares the persist transaction, so if it fails nothing
+        commits and no unaudited AI output is returned.
       content:
         application/json:
           schema: { $ref: '#/components/schemas/ErrorResponse' }
@@ -1343,6 +1463,18 @@ components:
     Audience:
       type: string
       enum: [patient, doctor]
+    AiUrgency:
+      type: string
+      enum: [routine, soon, urgent, emergency]
+      description: >
+        Routing urgency. A closed enum checked server-side after the model answers. `emergency` is
+        coupled to `redFlag` in both directions — no response ever carries one without the other.
+    AiInferenceStatus:
+      type: string
+      enum: [succeeded, failed, refused]
+    AiInferenceKind:
+      type: string
+      enum: [complaint_parse]
 
     # ── specialties ──
     SpecialtyCreate:
@@ -1901,6 +2033,121 @@ components:
         data:
           type: array
           items: { $ref: '#/components/schemas/AuditLog' }
+        meta: { $ref: '#/components/schemas/PageMeta' }
+
+    # ── ai (Phase 2a) ──
+    ComplaintParseRequest:
+      type: object
+      required: [text]
+      additionalProperties: false
+      properties:
+        text:
+          type: string
+          minLength: 10
+          maxLength: 2000
+          description: >
+            The patient's free-text complaint. **Normalized before validation** (NFKC, zero-width
+            and bidi characters stripped, whitespace collapsed, prompt sentinels removed), so the
+            length bounds apply to the normalized value — a 2,400-character zero-width-padded
+            payload is a 400, not a bill. The text itself is never stored: only its SHA-256 and its
+            code-point length are persisted (ADR 0011). No other field is accepted (no model or
+            prompt override, no userId — the actor comes from the verified JWT).
+          example: I have an itchy red rash on both forearms that started about five days ago.
+    SuggestedSpecialty:
+      type: object
+      description: >
+        A catalog row the specialties service returned. The model's raw slug is allow-listed against
+        the catalog first, so this object structurally cannot carry a fabricated or fuzzy-matched
+        slug; an unknown slug becomes `null` here.
+      required: [id, name, slug]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        slug: { type: string }
+    ComplaintParse:
+      type: object
+      required:
+        [id, symptoms, durationDays, urgency, suggestedSpecialty, redFlag, advisory, model, promptVersion, createdAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: public_id of the ai_inferences spend-and-outcome row (also listed by GET /ai/inferences)
+        symptoms:
+          type: array
+          maxItems: 10
+          items: { type: string, maxLength: 80 }
+          description: Bounded model-authored labels — trimmed, de-duplicated, control characters stripped. Data, not markup.
+        durationDays: { type: [integer, 'null'], minimum: 0, maximum: 3650 }
+        urgency: { $ref: '#/components/schemas/AiUrgency' }
+        suggestedSpecialty:
+          oneOf:
+            - $ref: '#/components/schemas/SuggestedSpecialty'
+            - type: 'null'
+        redFlag:
+          type: boolean
+          description: >
+            True when the model flagged an emergency **or** the deterministic server-side backstop
+            matched a listed phrase (escalate-only — it can never lower urgency). The backstop's
+            phrase list is **not clinically validated**, is **English-only**, and matches contiguous
+            phrases only; see docs/ai/spec.md §12.3.
+        advisory:
+          type: string
+          description: >
+            A **server-authored constant** selected from (redFlag, urgency) — never model prose. The
+            model has no free-text output channel at all.
+        model: { type: string, description: The model the provider actually served (response.model), not the configured name }
+        promptVersion: { type: string, description: The prompt constant version, so an output stays attributable }
+        createdAt: { type: string, format: date-time }
+    ComplaintParseResponse:
+      type: object
+      properties:
+        success: { type: boolean, enum: [true] }
+        data: { $ref: '#/components/schemas/ComplaintParse' }
+    AiInference:
+      type: object
+      description: >
+        One spend-and-outcome row from the caller's own history. Not a clinical record: it holds no
+        complaint text and `input_sha256` is never returned.
+      required:
+        [id, kind, status, urgency, symptoms, durationDays, suggestedSpecialtySlug, redFlag, cached,
+         model, promptVersion, inputChars, inputTokens, outputTokens, latencyMs, errorCode, createdAt]
+      properties:
+        id: { type: string, format: uuid }
+        kind: { $ref: '#/components/schemas/AiInferenceKind' }
+        status: { $ref: '#/components/schemas/AiInferenceStatus' }
+        urgency:
+          oneOf:
+            - $ref: '#/components/schemas/AiUrgency'
+            - type: 'null'
+          description: From the stored output; null unless status is succeeded
+        symptoms:
+          type: array
+          items: { type: string }
+          description: Empty unless status is succeeded
+        durationDays: { type: [integer, 'null'] }
+        suggestedSpecialtySlug:
+          type: [string, 'null']
+          description: >
+            Projected from the stored JSONB (the slug that was allow-listed at parse time) rather
+            than re-resolved, so a page costs exactly one query — no N+1.
+        redFlag: { type: boolean }
+        cached: { type: boolean, description: Served from the content-hash cache — zero provider spend }
+        model: { type: string }
+        promptVersion: { type: string }
+        inputChars: { type: integer, description: Code-point length of the normalized complaint }
+        inputTokens: { type: integer, description: Provider-reported spend; 0 on a cache hit or a pre-provider failure }
+        outputTokens: { type: integer }
+        latencyMs: { type: integer }
+        errorCode: { type: [string, 'null'], description: The stable error code on a non-success (e.g. AiRefused) }
+        createdAt: { type: string, format: date-time }
+    AiInferenceListResponse:
+      type: object
+      properties:
+        success: { type: boolean, enum: [true] }
+        data:
+          type: array
+          items: { $ref: '#/components/schemas/AiInference' }
         meta: { $ref: '#/components/schemas/PageMeta' }
 
     # ── internal ──

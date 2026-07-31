@@ -37,9 +37,14 @@ Repeatable script: **[`scripts/curl-test-ai.sh`](../../scripts/curl-test-ai.sh)*
 free by default; `AI_QA_SPEND=1` adds the provider-bound cases.
 
 > Checked against **[`spec.md`](./spec.md) §3.4 (status codes) / §8 (the 23 rules) / §9 (error codes)**,
-> not against `200`. The contract additions of §17.1 are **not yet in
-> [`contracts/openapi.yaml`](../../contracts/openapi.yaml)** (that is `/update-docs` work, still `[ ]`
-> in [tasks.md](./tasks.md)), so the spec is the comparison baseline for this run.
+> not against `200`. The contract additions of §17.1 were **not yet in
+> [`contracts/openapi.yaml`](../../contracts/openapi.yaml)** at the time of this run, so the spec is the
+> comparison baseline for it.
+>
+> _Editor's note (2026-07-31, `/update-docs`): the contract has since landed — the `ai` tag and both
+> operations are in `contracts/openapi.yaml` and match every code observed below. **[F-2] has been
+> fixed** in commit `fafdeac`; [F-1] and [F-3] remain open. This document is left as the historical
+> record of the run and is not re-written._
 
 ---
 
@@ -390,6 +395,10 @@ $ npx tsx --import reflect-metadata scripts/purge-ai-inferences.ts --dry-run --v
 
 So the fix is either `import 'reflect-metadata';` as the first line of the script, or
 `"purge:ai": "tsx --import reflect-metadata scripts/purge-ai-inferences.ts"`.
+
+> **Resolved (commit `fafdeac`):** the first option was taken — `import 'reflect-metadata';` is now the
+> script's first import. Retention runs; the runbook documents the job at
+> [runbook.md §6.5](../runbook.md#65-retention--the-purgeai-job).
 
 ### F-3 · The red-flag backstop is contiguous-phrase matching — three confirmed consequences (known limitation, quantified here)
 

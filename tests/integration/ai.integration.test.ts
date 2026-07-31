@@ -688,6 +688,42 @@ describe('spend guard end to end (ADR 0012, rules 6, 7, 8, 9)', () => {
     expect(second.status).toBe(200);
     expect(stub.requests).toHaveLength(2);
   });
+
+  // The allow-list is authoritative for the PERSISTED ROW too, not only for the POST response
+  // (rule 13). Within the 24h cache TTL a specialty can be deleted or renamed, so a hit must
+  // re-resolve and store what it actually got — otherwise POST and GET disagree for the same id and
+  // the history hands back a slug that is no longer in the catalog.
+  it('should persist the RE-RESOLVED slug on a cache hit after the specialty is deleted', async () => {
+    await db('specialties').insert({name: 'Cardiology', slug: 'cardiology', description: null});
+    stub.always(okPayload({...MODEL_OUTPUT, suggestedSpecialtySlug: 'cardiology'}));
+
+    const first = await parse({text: COMPLAINT});
+    expect(first.status).toBe(200);
+    expect(first.body.data.suggestedSpecialty).toMatchObject({slug: 'cardiology'});
+
+    // The catalog changes underneath the cached entry.
+    await db('specialties').where({slug: 'cardiology'}).del();
+
+    const second = await parse({text: COMPLAINT}, patientCookie(OTHER_PATIENT_ID));
+
+    expect(second.status).toBe(200);
+    expect(stub.requests).toHaveLength(1); // still a cache hit — nothing was spent
+    expect(second.body.data.suggestedSpecialty).toBeNull();
+
+    // …and the ROW agrees with the response, so GET /ai/inferences cannot resurrect the slug.
+    const cachedRow = (await rows())[1];
+    expect(cachedRow.output).toMatchObject({
+      suggestedSpecialtySlug: null,
+      slugRejected: true,
+      cached: true,
+    });
+
+    const history = await request(app)
+      .get('/api/ai/inferences')
+      .set('Cookie', patientCookie(OTHER_PATIENT_ID));
+    expect(history.status).toBe(200);
+    expect(JSON.stringify(history.body)).not.toContain('cardiology');
+  });
 });
 
 describe('admission control (rateLimitStrict, fail-closed) and trust proxy', () => {
@@ -708,6 +744,35 @@ describe('admission control (rateLimitStrict, fail-closed) and trust proxy', () 
     // The rejected request never reached the provider and left no row.
     expect(stub.requests).toHaveLength(env.ai.userRpm);
     expect(await rows()).toHaveLength(env.ai.userRpm);
+  });
+
+  // Against REAL Redis: the window TTL is armed in the same atomic MULTI as the INCR, with NX. The
+  // old `if (count === 1) pexpire(...)` could leave a key with NO TTL (INCR ok, PEXPIRE fails) —
+  // and a counter that never expires 429s that caller forever.
+  it('should always leave the counter key with a TTL, on the first hit and on later ones', async () => {
+    await parse({text: COMPLAINT});
+    const key = `ai:rpm:user:${PATIENT_ID}`;
+    const firstTtl = await redis.pttl(key);
+    expect(Number(await redis.get(key))).toBe(1);
+    expect(firstTtl).toBeGreaterThan(0);
+
+    await parse({text: `${COMPLAINT} again`});
+
+    expect(Number(await redis.get(key))).toBe(2);
+    // Fixed, not sliding: NX means the second hit never re-arms (and so never extends) the window.
+    expect(await redis.pttl(key)).toBeLessThanOrEqual(firstTtl);
+    expect(await redis.pttl(key)).toBeGreaterThan(0);
+  });
+
+  it('should re-arm a counter key that somehow lost its TTL, instead of 429-ing that caller forever', async () => {
+    const key = `ai:rpm:user:${PATIENT_ID}`;
+    // The exact residue the old non-atomic path could leave behind: a persistent, un-expiring key.
+    await redis.set(key, '1');
+    expect(await redis.pttl(key)).toBe(-1); // no TTL
+
+    await parse({text: COMPLAINT});
+
+    expect(await redis.pttl(key)).toBeGreaterThan(0);
   });
 
   it('should bucket two different X-Forwarded-For clients separately (trust proxy = 1, §7.1.1)', async () => {

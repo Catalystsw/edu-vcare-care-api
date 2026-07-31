@@ -3,18 +3,22 @@ title: "AI module — Tasks (Phase 2a: LLM complaint parsing)"
 owner: care-team
 service: care-service
 module: ai
-status: in-progress
-last_verified: 2026-07-30
+status: complete
+last_verified: 2026-07-31
 tags: [module, ai, llm, openai, phase-2a, tasks]
 related:
   - spec
   - brainstorm
+  - manual-qa
+  - ../adr/0010-llm-integration-inside-care
+  - ../adr/0011-no-raw-complaint-text-at-rest
+  - ../adr/0012-token-budget-reserve-reconcile
   - ../../contracts/openapi.yaml
 ---
 
 # ai — Tasks
 
-_Source: docs/ai/spec.md (v1.1, approved) • Contract: contracts/openapi.yaml • Updated: 2026-07-30_
+_Source: docs/ai/spec.md (v1.1, approved) • Contract: contracts/openapi.yaml • Updated: 2026-07-31_
 _Branch: `feat/ai-llm-complaint-parsing` • Tracking issue: **#21**_
 
 ## Legend
@@ -50,7 +54,17 @@ _Branch: `feat/ai-llm-complaint-parsing` • Tracking issue: **#21**_
 - [x] (mount) `routes.use('/ai', aiRoutes)` in `src/routes.ts`
 - [x] (retention) `scripts/purge-ai-inferences.ts` + `"purge:ai"` npm script (§15)
 - [x] (typecheck) `npm run typecheck` green
-- [ ] (tests) unit §16.1 cases 1–31 + integration §16.2  ← handed to /write-tests
+- [x] (tests) unit §16.1 cases 1–31 + integration §16.2 — **804 unit tests / 55 suites green**
+      (whole-repo run, 2026-07-31, after the code-review fixes below; was 781) and **65 integration
+      tests** for this module against real Postgres + Redis with an in-process loopback stub for
+      OpenAI (a `beforeAll` guard asserts the base URL is loopback and the key is the fake one, so no
+      test can spend a real token).
+      The suites found and fixed two real defects — the keyset-cursor precision bug (deviation 12)
+      and the `purge:ai` boot crash (QA finding F-2). `npm run typecheck` green.
+- [x] (review) round 1 — `docs/ai/reviews/review-20260731-0014.md`: 0 critical / 0 high / 3 medium /
+      2 low. **All 5 addressed 2026-07-31** (deviations 13–17), each with the test that would have
+      caught it. Awaiting re-review; the review file is kept until then. One follow-up is owed
+      outside the code: spec §7.3's reservation formula (deviation 13).
 - [x] (manual-qa) CURL smoke (§18 step 11, sub-cases a–h) — [manual-qa.md](./manual-qa.md) +
       [`scripts/curl-test-ai.sh`](../../scripts/curl-test-ai.sh). 50 pass / 1 fail / 8 not-verified,
       8 real provider calls, 6 662 tokens. (a) happy path ✅ · (b) schema accepted — no
@@ -59,10 +73,20 @@ _Branch: `feat/ai-llm-complaint-parsing` • Tracking issue: **#21**_
       via a pre-loaded counter — no spend) · (g) `AI_ENABLED=false` **not verified** (the server
       could not be restarted) · (h) `GET /ai/inferences` with real token counts ✅.
       **Three findings — see manual-qa.md:** F-1 malformed JSON ⇒ 500 without `correlationId`
-      (repo-wide, pre-existing); **F-2 `npm run purge:ai` crashes — missing `reflect-metadata`, so
-      retention (rule 22) cannot run**; F-3 the red-flag backstop's paraphrase gap / false fires /
-      Arabic gap, now measured.
-- [ ] (docs) contract additions (§17.1), ADRs 0010–0012, service-card, INDEX, runbook, future.md  ← handed to /update-docs
+      (repo-wide, pre-existing — **still open**, a Phase-1 cross-cutting fix, out of this module's
+      scope); **F-2 `npm run purge:ai` crashes — missing `reflect-metadata`** (**FIXED** in commit
+      `fafdeac`: `import 'reflect-metadata'` is now the script's first import, so 30-day retention
+      runs); F-3 the red-flag backstop's paraphrase gap / false fires / Arabic gap, now measured —
+      **not a code defect and still open as a clinical-content item** (spec §20).
+- [x] (docs) contract additions (§17.1), ADRs 0010–0012, service-card, INDEX, runbook, future.md
+      — landed 2026-07-31 by /update-docs. `contracts/openapi.yaml` now carries the `ai` tag, both
+      operations, every §3.4 status code (200/400/401/403/422/429/500/502/503), `Retry-After` on
+      both `429` flavours, and the new `UnprocessableContent` / `ServiceUnavailable` /
+      `InternalError` responses; `UpstreamError`'s description was widened to "Identity **or the LLM
+      provider**". Also updated: `architecture/{future,api,data-model}.md`, `system-design.md`,
+      `INDEX.md`, `service-card.md`, `runbook.md` (a full `## 6. AI (Phase-2a)` section).
+      **Owed in the hub (platform-altitude, not editable from here):** the PRD §12 amendment —
+      raised as part of the same pass, see the ADR 0010 "Consequences".
 
 ## As-built deviations from the spec
 
@@ -169,6 +193,52 @@ _Branch: `feat/ai-llm-complaint-parsing` • Tracking issue: **#21**_
     but are **deliberately left untouched** — out of this PR's scope and tracked separately by the
     coordinator.
 
+_Deviations 13–17 come from the round-1 code review (`reviews/review-20260731-0014.md`), fixed
+2026-07-31 — not from the original build. Each landed with the test that would have caught it._
+
+13. **The worst-case reservation divisor is SCRIPT-AWARE (2 or 4 chars/token), not the single constant
+    of spec §7.3.** *(Code review 2026-07-31, Low #2 — a spec-and-code change; the spec amendment is
+    owed by the docs owner.)* §7.3's `ceil((inputChars + instructions.length) / 4)` is the English rule
+    of thumb; Arabic — a first-class input (QA case E4) — tokenizes at roughly 2 chars/token, so a
+    2,000-character Arabic complaint reserved ~500 tokens against ~700–1,000 actually billed and the
+    *boundary* request could push a counter past its cap before `reconcile`'s honest-overspend `INCRBY`
+    corrected it. Rule 6 says the budget is never exceeded "including by the boundary request".
+    As built: `CHARS_PER_TOKEN_LATIN = 4` / `CHARS_PER_TOKEN_NON_LATIN = 2`, picked per SEGMENT by
+    `isMajorityNonAscii` (new, `src/pkg/utils/string.ts`, code-point based). The complaint and the
+    instructions (system prompt + injected catalog) are measured separately, so an Arabic complaint is
+    not diluted to "majority ASCII" by the English prompt. Over-reserving is the safe direction and is
+    refunded by `reconcile` on the provider's real `total_tokens`. **Owed: spec §7.3 must be amended to
+    the two-constant formula.**
+14. **Provider `usage` is ACCUMULATED across retry attempts.** *(Code review 2026-07-31, Medium.)* The
+    client recomputed `usage` per loop iteration, so a `status:'failed'` attempt that reported 400
+    tokens followed by a successful retry reporting 500 reconciled on 500 while the provider billed 900
+    — the daily counters drifted monotonically LOW, i.e. real spend exceeded what the guard believed.
+    As built: `createJson` keeps a running `spent` (folded in immediately after `toUsage`, before any
+    branch can `continue` or throw), and `withSpent()` attaches it to an error raised on a later attempt
+    so a first attempt's tokens survive a throwing retry. Error messages remain fixed constants.
+15. **`rateLimitStrict` is bounded and atomic.** *(Code review 2026-07-31, Medium — the same 40s-hang
+    class as deviation 6, on the one Redis seam that had been left unbounded.)* Every call now goes
+    through `withTimeout(…, 1s)`, and the counter + window are set in ONE `MULTI`
+    (`INCR` + `PEXPIRE … NX`) instead of `INCR` then a conditional `PEXPIRE`. Two defects closed: a
+    connected-but-unresponsive Redis parked the request in the FIRST middleware (so none of the bounded
+    fail-closed paths behind it were ever reached) instead of returning `503 RateLimiterUnavailable`;
+    and an `INCR`-ok/`PEXPIRE`-fails sequence left a key with NO TTL, which only grows — 429-ing that
+    caller permanently. `NX` also repairs any key already orphaned without a TTL. Fixed-window semantics
+    are unchanged; the fail-OPEN `src/lib/http/rate-limit.ts` is still deliberately untouched.
+16. **A content-cache HIT re-resolves AND re-persists the specialty slug.** *(Code review 2026-07-31,
+    Medium.)* The hit path spread `{...cached.output, cached: true}`, keeping the cached
+    `suggestedSpecialtySlug` and `slugRejected: false` even when the re-resolution returned null — so
+    within the 24h TTL a deleted/renamed specialty (or a failed lookup) produced a POST saying
+    `suggestedSpecialty: null` and a stored row saying `"dermatology"`, and `GET /ai/inferences` handed
+    back an off-catalog slug. As built the hit path builds the output exactly as `settle()` does. Rule 13
+    now holds for the persisted row, not only for the response.
+17. **One outcome log line serves both success paths (`cached` is real).** *(Code review 2026-07-31,
+    Low.)* The hit path returned before the log entirely and the success log hard-coded `cached: false`,
+    so spec §10.3's `cached` field could never be `true` and the hit rate was unobservable (QA measured
+    28 rows against 9 log lines). As built: a private `logParseOutcome()` called from both paths, with
+    `AiParseOutcomeSpend` in `types.ts` (§6). A hit logs zero tokens, the cached model/prompt version and
+    no `responseId` — there was no provider call to identify.
+
 ## Verified by hand (no real OpenAI call was ever made)
 Against a loopback stub provider and a local Redis, before hand-off to /write-tests:
 - request contract: `store:false`, `user === sha256(userId)`, `text.format.strict === true`,
@@ -204,13 +274,20 @@ Against a loopback stub provider and a local Redis, before hand-off to /write-te
   under `src/`, `src/app/ai/**` is imported only by `src/routes.ts` (mount) and `src/lib/di/container.ts`
   (register); `src/lib/llm-client/**` only by `src/app/ai/service/ai.service.ts` and `container.ts`; and
   `import … from 'openai'` appears in exactly **one** file, `src/lib/llm-client/llm-client.ts`. The
-  architectural test that keeps it true belongs to /write-tests (case 31).
+  architectural test that keeps it true now exists — `tests/unit/ai/architecture.test.ts` (case 31).
   - **Note for case 31:** `scripts/purge-ai-inferences.ts` is a **third** importer of `src/app/ai/**`
     (`cost.ts` + the repository). That is required by §15.2 ("SQL stays in the repository layer") and is
-    not a core path — the assertion should stay scoped to `src/app/**` / `src/lib/**` as §16.1 words it,
-    or explicitly allow `scripts/`.
-- **The migration has NOT been run** against any database (out of scope for this pass). `npm run migrate`
-  is still owed before manual QA.
+    not a core path — the assertion stays scoped to `src/app/**` / `src/lib/**` as §16.1 words it.
+- ~~**The migration has NOT been run** against any database.~~ **Run since 2026-07-30:** manual QA
+  applied 18/18 migrations to `care_qa` and verified the table's 16 columns, 4 CHECK constraints and
+  5 indexes live (manual-qa.md L1).
+- **Open, not closed:** QA finding **F-1** (a malformed JSON body returns `500 InternalError` with no
+  `correlationId`, instead of the `400` this module's §3.4 documents) is repo-wide and pre-existing —
+  the fix is a Phase-1 cross-cutting change and is deliberately out of this module's scope. The
+  contract records the endpoint's intended `400`; the code does not yet honour it for that one input.
+- **Pre-existing cursor-precision pattern** in the `audit`, `consultations`, `doctors`, `records`
+  repositories and (worse) in `lib/http/pagination/cursor-pagination.ts` is tracked as issue **#22**;
+  integration-suite flakiness from leftover `ratelimit:*` keys as issue **#23**. Neither was fixed here.
 - `RED_FLAG_TERMS_VERSION` (`rf-1`) is exported but not yet persisted per row — the spec attributes a
   terms revision through `prompt_version`, so a terms change must bump
   `COMPLAINT_PARSE_PROMPT_VERSION` in the same commit. If per-row terms attribution is wanted

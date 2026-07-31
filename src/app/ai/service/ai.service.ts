@@ -38,9 +38,13 @@ import {COMPLAINT_PARSE_SCHEMA, COMPLAINT_PARSE_SCHEMA_NAME} from '../prompt/com
 import {matchesRedFlagBackstop} from '../red-flag-backstop';
 import * as aiRepo from '../repository/ai-inference.repository';
 import {AI_SPEND_GUARD} from '../tokens';
+import {isMajorityNonAscii} from '../../../pkg/utils/string';
 import type {
   AiCaller,
   AiInferenceListQuery,
+  AiInputFingerprint,
+  AiParseOutcomeSpend,
+  ComplaintParseOutput,
   ComplaintParseResult,
   NewAiInference,
   Page,
@@ -52,8 +56,17 @@ const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 100;
 const MAX_SYMPTOMS = 10;
 // Rough tokens-per-character for the worst-case reservation. Deliberately pessimistic-cheap: an
-// under-estimate of the divisor would UNDER-reserve, which is the direction that breaks the budget.
-const CHARS_PER_TOKEN = 4;
+// OVER-estimate of the divisor would UNDER-reserve, which is the direction that breaks the budget.
+//
+// Tokens-per-character is SCRIPT-dependent, so one constant cannot serve both: ~4 chars/token is the
+// English rule of thumb, while Arabic (a first-class input here) tokenizes at roughly 2. Using the
+// Latin constant for an Arabic complaint reserves about half of what is actually billed, which lets
+// the BOUNDARY request push a counter past its cap before `reconcile` corrects it — exactly what
+// rule 6 forbids. Each SEGMENT (the complaint, the instructions+catalog) is measured on its own, so
+// an Arabic complaint is not diluted by the English system prompt. Over-reserving is the safe
+// direction: `reconcile` refunds the difference on the provider's real numbers.
+const CHARS_PER_TOKEN_LATIN = 4;
+const CHARS_PER_TOKEN_NON_LATIN = 2;
 // Residual control characters in a model-authored label (the DTO bounds length, not content).
 const LABEL_CONTROL_CHARS = /[\u0000-\u001F\u007F-\u009F\u200B-\u200D\uFEFF]/g;
 
@@ -102,6 +115,7 @@ export class AiService {
     const normalized = dto.text;
     const inputChars = [...normalized].length; // code points — stable across surrogate pairs
     const inputSha256 = sha256Hex(normalized);
+    const fingerprint: AiInputFingerprint = {inputSha256, inputChars};
 
     // rule 5 — BREAKER BEFORE BUDGET. An open breaker must not reserve tokens.
     if (await this.llm.isBreakerOpen()) {
@@ -117,19 +131,31 @@ export class AiService {
     const cacheStartedAt = Date.now();
     const cached = await this.spend.readCachedOutput(inputSha256);
     if (cached) {
-      const specialty = await this.resolveSpecialty(cached.output.suggestedSpecialtySlug);
-      return this.persistSuccess(
-        caller,
-        {inputSha256, inputChars},
-        {output: {...cached.output, cached: true}, specialty},
-        {
-          model: cached.model,
-          promptVersion: cached.promptVersion,
-          inputTokens: 0,
-          outputTokens: 0,
-          latencyMs: Date.now() - cacheStartedAt,
-        },
-      );
+      // rule 13 must hold for the PERSISTED ROW, not only for this response. The cached slug is
+      // re-resolved through the allow-list and the output is then rebuilt from THAT result exactly
+      // as `settle()` does — never spread from the cache entry. Within the 24h TTL the specialty can
+      // be renamed or deleted (or the lookup can fail and degrade to null); spreading would keep the
+      // cached slug and `slugRejected: false` on the row, so `GET /ai/inferences` would hand back a
+      // slug the allow-list had just rejected and contradict the POST for the same id.
+      const proposed = cached.output.suggestedSpecialtySlug;
+      const specialty = await this.resolveSpecialty(proposed);
+      const output: ComplaintParseOutput = {
+        ...cached.output,
+        suggestedSpecialtySlug: specialty?.slug ?? null,
+        slugRejected: proposed !== null && specialty === null,
+        cached: true,
+      };
+      const spend: AiParseOutcomeSpend = {
+        model: cached.model,
+        promptVersion: cached.promptVersion,
+        inputTokens: 0,
+        outputTokens: 0,
+        totalTokens: 0,
+        latencyMs: Date.now() - cacheStartedAt,
+      };
+      const cachedResult = await this.persistSuccess(caller, fingerprint, {output, specialty}, spend);
+      this.logParseOutcome(caller, fingerprint, output, spend);
+      return cachedResult;
     }
 
     // The catalog read happens BEFORE the reservation because the injected catalog is billed input
@@ -137,12 +163,14 @@ export class AiService {
     const instructions = buildInstructions(await this.catalogLines(caller.correlationId));
     const input = buildComplaintInput(normalized);
 
-    // Worst case = every character we send, at the cheapest plausible tokens-per-char, PLUS the full
-    // output allowance. `instructions.length` is included deliberately: the system prompt and the
-    // injected catalog are billed input, so omitting them makes the "worst case" systematically
-    // short and turns a hard ceiling into a soft one (ai spec §7.3).
+    // Worst case = every character we send, at the cheapest plausible tokens-per-char FOR ITS SCRIPT,
+    // PLUS the full output allowance. The instructions are counted deliberately: the system prompt
+    // and the injected catalog are billed input, so omitting them makes the "worst case"
+    // systematically short and turns a hard ceiling into a soft one (ai spec §7.3).
     const worstCase =
-      Math.ceil((inputChars + instructions.length) / CHARS_PER_TOKEN) + env.openai.maxOutputTokens;
+      this.tokenCeiling(normalized, inputChars) +
+      this.tokenCeiling(instructions, instructions.length) +
+      env.openai.maxOutputTokens;
 
     // rules 6/7 — reserve before the call, fail closed on Redis, release on a budget breach.
     const reservation = await this.spend.reserve(caller.userId, worstCase);
@@ -175,7 +203,7 @@ export class AiService {
           : AiUnavailableError;
         await this.persistFailure(
           caller,
-          {inputSha256, inputChars},
+          fingerprint,
           appError.code,
           usage,
           Date.now() - startedAt,
@@ -196,7 +224,7 @@ export class AiService {
         });
         await this.persistFailure(
           caller,
-          {inputSha256, inputChars},
+          fingerprint,
           AiRefusedError.code,
           usage,
           outcome.latencyMs,
@@ -219,7 +247,7 @@ export class AiService {
         });
         await this.persistFailure(
           caller,
-          {inputSha256, inputChars},
+          fingerprint,
           AiResponseIncompleteError.code,
           usage,
           outcome.latencyMs,
@@ -236,7 +264,7 @@ export class AiService {
       } catch (err) {
         await this.persistFailure(
           caller,
-          {inputSha256, inputChars},
+          fingerprint,
           AiOutputInvalidError.code,
           usage,
           outcome.latencyMs,
@@ -249,27 +277,7 @@ export class AiService {
       // Hygiene → allow-list → coherence → escalate-only backstop.
       const resolved = await this.settle(validated, normalized);
 
-      const result = await this.persistSuccess(
-        caller,
-        {inputSha256, inputChars},
-        resolved,
-        {
-          model: outcome.model,
-          promptVersion: COMPLAINT_PARSE_PROMPT_VERSION,
-          inputTokens: usage.inputTokens,
-          outputTokens: usage.outputTokens,
-          latencyMs: outcome.latencyMs,
-        },
-      );
-
-      // Cache AFTER the commit, so a cached entry always corresponds to a persisted, audited row.
-      // Only successes are cached — a transient failure must never be sticky.
-      await this.spend.writeCachedOutput(inputSha256, resolved.output, outcome.model);
-
-      this.logger.info('AI complaint parsed', {
-        inputSha256,
-        inputChars,
-        status: AiInferenceStatus.Succeeded,
+      const spent: AiParseOutcomeSpend = {
         model: outcome.model,
         promptVersion: COMPLAINT_PARSE_PROMPT_VERSION,
         inputTokens: usage.inputTokens,
@@ -277,18 +285,14 @@ export class AiService {
         totalTokens: usage.totalTokens,
         latencyMs: outcome.latencyMs,
         responseId: outcome.responseId,
-        cached: false,
-        redFlag: resolved.output.redFlag,
-        slugRejected: resolved.output.slugRejected,
-        backstopMatched: resolved.output.backstopMatched,
-        estimatedCostUsd: estimateCostUsd(
-          usage.inputTokens,
-          usage.outputTokens,
-          env.openai.pricePer1mInput,
-          env.openai.pricePer1mOutput,
-        ),
-        correlationId: caller.correlationId,
-      });
+      };
+      const result = await this.persistSuccess(caller, fingerprint, resolved, spent);
+
+      // Cache AFTER the commit, so a cached entry always corresponds to a persisted, audited row.
+      // Only successes are cached — a transient failure must never be sticky.
+      await this.spend.writeCachedOutput(inputSha256, resolved.output, outcome.model);
+
+      this.logParseOutcome(caller, fingerprint, resolved.output, spent);
 
       return result;
     } finally {
@@ -312,6 +316,50 @@ export class AiService {
     return aiRepo.listAiInferencesByUser(caller.userId, {
       limit,
       ...(query.cursor ? {cursor: query.cursor} : {}),
+    });
+  }
+
+  // The worst-case token count for one segment of what we send, at the cheapest plausible
+  // tokens-per-character FOR THAT SEGMENT'S SCRIPT (see the constants above).
+  private tokenCeiling(text: string, chars: number): number {
+    return Math.ceil(
+      chars / (isMajorityNonAscii(text) ? CHARS_PER_TOKEN_NON_LATIN : CHARS_PER_TOKEN_LATIN),
+    );
+  }
+
+  // ONE outcome log line for BOTH success paths — a fresh parse and a cache hit. Hoisted here
+  // precisely so `cached` reports what actually happened (ai spec §10.3): a hard-coded `false` makes
+  // the cache-hit rate unobservable, and a hit that returns before the log makes it invisible.
+  // Counters, ids and the fingerprint only — never complaint text, never symptom labels.
+  private logParseOutcome(
+    caller: AiCaller,
+    fingerprint: AiInputFingerprint,
+    output: ComplaintParseOutput,
+    spent: AiParseOutcomeSpend,
+  ): void {
+    this.logger.info('AI complaint parsed', {
+      inputSha256: fingerprint.inputSha256,
+      inputChars: fingerprint.inputChars,
+      status: AiInferenceStatus.Succeeded,
+      model: spent.model,
+      promptVersion: spent.promptVersion,
+      inputTokens: spent.inputTokens,
+      outputTokens: spent.outputTokens,
+      totalTokens: spent.totalTokens,
+      latencyMs: spent.latencyMs,
+      // Absent on a cache hit: there was no provider call to identify.
+      ...(spent.responseId !== undefined ? {responseId: spent.responseId} : {}),
+      cached: output.cached,
+      redFlag: output.redFlag,
+      slugRejected: output.slugRejected,
+      backstopMatched: output.backstopMatched,
+      estimatedCostUsd: estimateCostUsd(
+        spent.inputTokens,
+        spent.outputTokens,
+        env.openai.pricePer1mInput,
+        env.openai.pricePer1mOutput,
+      ),
+      correlationId: caller.correlationId,
     });
   }
 
@@ -436,15 +484,9 @@ export class AiService {
 
   private async persistSuccess(
     caller: AiCaller,
-    fingerprint: {inputSha256: string; inputChars: number},
+    fingerprint: AiInputFingerprint,
     resolved: ResolvedComplaintParse,
-    spend: {
-      model: string;
-      promptVersion: string;
-      inputTokens: number;
-      outputTokens: number;
-      latencyMs: number;
-    },
+    spend: AiParseOutcomeSpend,
   ): Promise<ComplaintParseResult> {
     const inference = await this.persist(caller, {
       kind: AiInferenceKind.ComplaintParse,
@@ -466,7 +508,7 @@ export class AiService {
 
   private async persistFailure(
     caller: AiCaller,
-    fingerprint: {inputSha256: string; inputChars: number},
+    fingerprint: AiInputFingerprint,
     errorCode: string,
     usage: LlmUsage | null,
     latencyMs: number,

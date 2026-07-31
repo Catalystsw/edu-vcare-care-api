@@ -56,6 +56,23 @@ export function normalizeComplaintText(value: string): string {
   return collapseWhitespace(collapseWhitespace(canonical).replace(SENTINELS, ' '));
 }
 
+// Are MOST code points outside ASCII? Used to pick a script-aware tokens-per-character estimate for
+// the AI spend guard's worst-case reservation: Latin text tokenizes at roughly 4 characters per
+// token, Arabic and CJK at roughly 2, so a single constant systematically UNDER-estimates one of
+// them — and under-estimating is the direction that lets a request overshoot its token budget.
+//
+// Deliberately crude and dependency-free: it decides between two constants, not a tokenizer.
+// Pure: same input ⇒ same output, no I/O.
+export function isMajorityNonAscii(value: string): boolean {
+  let total = 0;
+  let nonAscii = 0;
+  for (const char of value) {
+    total += 1;
+    if ((char.codePointAt(0) ?? 0) > 0x7f) nonAscii += 1;
+  }
+  return total > 0 && nonAscii * 2 > total;
+}
+
 function collapseWhitespace(value: string): string {
   return value
     .replace(/\r\n?/g, '\n')

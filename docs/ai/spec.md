@@ -5,7 +5,7 @@ service: care-service
 module: ai
 status: approved
 diataxis: reference
-last_verified: 2026-07-30
+last_verified: 2026-07-31
 tags: [module, ai, llm, openai, phase-2a, complaint-parsing, spend-guard, prompt-injection, security, spec]
 related:
   - brainstorm
@@ -33,11 +33,15 @@ stays **non-strict** (§3.5). One genuinely-open item remains and is a **clinica
 build blocker: the red-flag phrase list is **not clinically validated** and its **Arabic set is owed**
 — see [§20 Open questions](#20-open-questions).
 
-> **Contract is the source of truth.** This spec mirrors the **new** `ai` tag that must be added to
-> [`contracts/openapi.yaml`](../../contracts/openapi.yaml) (`POST /ai/complaint-parses`,
-> `GET /ai/inferences`) — see [§17 Contract & doc deltas](#17-contract--doc-deltas). Until that tag
-> lands, this spec is the drafting source for it; on any later divergence **the contract wins** and the
-> gap is recorded in [Open questions](#20-open-questions).
+> **Contract is the source of truth.** The `ai` tag and both operations (`POST /ai/complaint-parses`,
+> `GET /ai/inferences`) **landed in [`contracts/openapi.yaml`](../../contracts/openapi.yaml) on
+> 2026-07-31** — see [§17 Contract & doc deltas](#17-contract--doc-deltas) for the plan and
+> [§22.1](#221-the-contract-deltas-of-171-have-landed) for the two places the contract goes beyond
+> §17.1. On any divergence **the contract wins** over this document.
+>
+> **Read [§22 As-built notes](#22-as-built-notes-2026-07-31) before relying on any section below** —
+> twelve implementation deviations, what manual QA did and did **not** verify, and the measured
+> limitations of the red-flag backstop.
 >
 > **Doc altitude (hub [ADR 0004](../../../vcare-hub/adr/0004-doc-altitude-split.md)):** this is a
 > **service-scoped** doc — Care's own AI module. Platform-altitude content (the Phase-2 AI capability
@@ -744,7 +748,15 @@ tomorrow), the second is a platform-level cap that is not the caller's fault (a 
 ### 7.3 Reserve (before any provider call)
 
 ```
-worstCase = ceil((inputChars + instructionsChars) / 4) + OPENAI_MAX_OUTPUT_TOKENS
+// Amended 2026-07-31 (review finding L2, as-built deviation 13). The divisor is chosen PER SEGMENT,
+// not for the whole payload: a flat /4 under-reserves non-Latin scripts, and measuring the combined
+// payload would let the English instructions dilute an Arabic complaint back to "majority ASCII" —
+// leaving the under-reservation in place. Each segment is measured on its own.
+charsPerToken(s) = isMajorityNonAscii(s) ? 2 : 4          // code-point based
+
+worstCase = ceil(inputChars / charsPerToken(complaint))
+          + ceil(instructionsChars / charsPerToken(instructions))
+          + OPENAI_MAX_OUTPUT_TOKENS
 
 MULTI
   INCRBY ai:tok:global:<d>        worstCase
@@ -1654,6 +1666,109 @@ the doc/contract deltas of §17.
 
 ---
 
-## 22. As-built
+## 22. As-built notes (2026-07-31)
 
-_Empty — populated after implementation (`/develop` → `/update-docs`)._
+Written after implementation, tests and manual QA. **The spec above is left as written** — this
+section records where reality differs from it, not a rewrite of history. On any conflict the
+**contract** wins, then the code, then this section, then the body above.
+
+### 22.1 The contract deltas of §17.1 have landed
+`contracts/openapi.yaml` now carries the `ai` tag and both operations. Two additions beyond §17.1, both
+because the code produces them:
+
+- **`'500'` is documented on `POST /ai/complaint-parses`** (a new `components/responses/InternalError`),
+  for the `AuditWriteFailed` case of §13.1/rule 17. §17.1's YAML sketch omitted it while §3.4 listed it.
+- **The `429` is written inline rather than `$ref`-ing `TooManyRequests`**, so the mandatory
+  **`Retry-After`** header can be declared on it (a `$ref`'d response cannot add headers). Both `429`
+  flavours are described there: the RPM window remainder, and the seconds to UTC midnight for
+  `AiDailyTokenBudgetExceeded`.
+
+Also as specified: `UnprocessableContent` (422) and `ServiceUnavailable` (503) added, and
+`UpstreamError`'s description widened to "Identity **or the LLM provider**".
+
+### 22.2 Twelve as-built deviations from this spec
+They are enumerated, with reasoning and measurements, in [tasks.md](./tasks.md) §"As-built deviations"
+rather than duplicated here. The ones that change a documented behaviour:
+
+1. **Reconcile arithmetic uses `usage.total_tokens`**, not `inputTokens + outputTokens` (§7.4) — with
+   prompt caching the sum diverges from the total, and the total is what is charged. The **row** still
+   persists the provider's `input_tokens`/`output_tokens` verbatim, so §2.1 is unchanged.
+2. **The worst-case/`retry-after` interaction of §4.4 was internally contradictory** ("total budget =
+   timeout + 1,000 ms" vs "honor a `retry-after` of up to 2,000 ms"). As built: our own jittered
+   backoff consumes the slack, a **provider-instructed** `retry-after` wait extends the deadline by
+   exactly the amount waited, and a full timeout is never retried. Measured: timeout ⇒ 1 provider call,
+   `5xx` ⇒ 2, deterministic `401` ⇒ 1.
+3. **Two additions to the §4.1 client surface** — `isBreakerOpen()` (consults the Redis mirror without
+   consuming the half-open probe slot, so §7.3's "check the breaker before reserving" also works across
+   instances) and `onNeutral()` (releases the probe slot after a deterministic 4xx, which §4.4 says must
+   not count as an availability failure).
+4. **A missing `response.status` is treated as unavailable, not as completed** — guessing "completed"
+   would let a truncated body be parsed, which §4.3 forbids absolutely.
+5. **Two files not in the §21 list:** `src/pkg/utils/promise.ts` (`withTimeout`, a 1 s ceiling on every
+   Redis call in this module — `ioredis` queues commands while reconnecting, so an unbounded `await`
+   made "fail closed" take **>40 s**; after the fix, reserve fails closed in ~313 ms) and
+   `src/app/ai/cost.ts` (`estimateCostUsd`, shared by the service log and the purge summary, which
+   deliberately does not boot DI).
+6. **The keyset cursor carries microsecond precision taken from SQL text**, not from the entity's JS
+   `Date`. A real defect: `pg` parses `timestamptz` into a millisecond-only `Date`, so rows sharing a
+   millisecond were **silently dropped** from a caller's own history (measured: 4 rows, `limit=2`, 2
+   returned and 2 lost). `decodeCursor` now validates rather than type-checks, because the value reaches
+   a `::timestamptz` cast — an unvalidated string was a Postgres `22007` → **500** where the contract
+   promises `400 InvalidCursor`. The response's `createdAt` is unchanged (millisecond ISO-8601); only
+   the opaque cursor carries the extra precision.
+7. **The red-flag matcher strips apostrophes from both sides** rather than folding U+2019 → `'`, so one
+   apostrophe-free spelling covers `cant` / `can't` / `can’t`. Before the fix `can’t breathe` silently
+   did **not** match — a miss on the safety path.
+
+### 22.3 What was verified, and what was not
+- **Automated:** 781 unit tests (whole repo, 55 suites) + 62 integration tests for this module against
+  real Postgres and Redis, with an in-process loopback stub for OpenAI and a `beforeAll` guard that
+  makes reaching `api.openai.com` impossible. `npm run typecheck` green.
+- **Manual QA (2026-07-30, real provider, 8 calls, 6,662 tokens):** **50 pass / 1 fail / 8
+  not-verified** — [manual-qa.md](./manual-qa.md). The failure (**F-1**) is repo-wide and pre-existing:
+  a malformed JSON body returns `500 InternalError` **without `correlationId`**, where §3.4 documents
+  `400 ValidationError` — `express.json()` is mounted before the `correlationId` middleware. The fix is
+  a Phase-1 cross-cutting change, deliberately not made here.
+- **The eight not-verified cases** all need a restart or fault injection that the QA environment did not
+  allow: the kill switch (`AI_ENABLED=false`), provider outage/timeout, breaker-open, Redis-down
+  fail-closed, model refusal, truncation/unusable JSON, audit-write failure, and the retention purge.
+  They are covered by the unit and integration suites, **not** by an end-to-end run against the real
+  provider. `ai_inferences` contained **0** non-`succeeded` rows after QA, so no failure path was
+  exercised end-to-end.
+- **F-2 (`npm run purge:ai` crashed at startup, missing `reflect-metadata`) is FIXED** — 30-day
+  retention (rule 22 / ADR 0011) now runs. It was genuinely broken as first shipped.
+
+### 22.4 §12.3's limitations, now measured rather than predicted
+The escalate-only backstop behaves exactly as specified; what QA added is numbers, and they are worse
+than the prose suggests. It is **not clinically validated**, **English-only** (an Arabic cardiac
+emergency produced `backstopMatched: false`), and matches **contiguous phrases only**: a clinically
+identical paraphrase ("sharp pain in my chest… short of breath") did **not** match, and an unrelated
+phrase ("hit by a car", about a neighbour's dog) escalated a common cold to `emergency`. The same
+paraphrase family also drew two different model answers on two runs (`emergency` once, `urgent` with
+`redFlag:false` earlier). **Treat the backstop as a net for the exact phrasings enumerated in
+`red-flag-terms.ts`, and nothing more.** [§20](#20-open-questions) stays open.
+
+### 22.5 Doc-altitude follow-through (§1.3)
+- ✅ `docs/architecture/future.md` §1 amended (service-altitude) — it no longer claims AI is not a
+  module inside Care; the reasoning is kept and the four deferred capabilities are stated as such.
+- ✅ **ADRs 0010 / 0011 / 0012** written.
+- ✅ **Hub PRD §12 amended** (platform-altitude) via the hub, together with a hub ADR recording that
+  Phase 2a landed inside Care and linking down to ADR 0010. `service-card.md` and
+  `contracts/openapi.yaml` are **re-synced** by `scripts/sync-from-spoke.sh`, never hand-copied.
+
+### 22.6 Known gaps that are documented, not fixed
+- **A cache hit leaves no log line** and the `cached` log field can therefore never be `true` (as of
+  commit `fafdeac`): the service returns at the cache branch before
+  `logger.info('AI complaint parsed', …)`, which hard-codes `cached: false`. Cache-hit rate is
+  answerable from `ai_inferences`/`audit_logs`, not from the log stream (28 rows produced 9 log lines
+  during QA). _A `/review-code` fix for this was in flight when these notes were written — verify
+  before quoting it as current._
+- **A cached complaint is served even when the caller's daily budget is exhausted** — correct per §7.3
+  (the hash lookup precedes reserve, and a zero-spend answer needs no budget), but it means the budget
+  guards provider-bound work only.
+- **`estimatedCostUsd` never appears**, because `OPENAI_PRICE_PER_1M_*` ship at `0`: cost estimation is
+  **off by design** (§14.2), and the values are unverified placeholders.
+- **`RED_FLAG_TERMS_VERSION` (`rf-1`) is still not persisted per row** — a terms change must bump
+  `COMPLAINT_PARSE_PROMPT_VERSION` in the same commit to stay attributable.
+- **404s on `/api/ai/*` are Express's default HTML page**, not the shared error envelope (repo-wide,
+  pre-existing, outside this module's contract).

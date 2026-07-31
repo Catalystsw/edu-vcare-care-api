@@ -150,6 +150,73 @@ describe('LlmClient — retry policy (case 27)', () => {
   );
 });
 
+// A retried attempt is NOT a free attempt. The provider bills a `status:'failed'` response, so the
+// usage the client reports must be the SUM across attempts — otherwise the spend guard reconciles on
+// the last attempt only and `ai:tok:*` drifts permanently LOW, i.e. real spend exceeds what the
+// budget guard believes (spec rule 6 / ADR 0012, the unsafe direction).
+describe('LlmClient — usage is ACCUMULATED across attempts, never overwritten', () => {
+  const usageOf = (total: number, input = total - 100, output = 100) => ({
+    usage: {input_tokens: input, output_tokens: output, total_tokens: total},
+  });
+
+  it('should report attempt-1 + attempt-2 tokens when a usage-bearing `failed` retry then succeeds', async () => {
+    openaiMock.create
+      .mockResolvedValueOnce(okResponse(undefined, {status: 'failed', ...usageOf(400)}))
+      .mockResolvedValueOnce(okResponse(undefined, usageOf(500)));
+
+    const outcome = await client.createJson(request);
+
+    expect(openaiMock.create).toHaveBeenCalledTimes(2);
+    expect(outcome.kind).toBe('ok');
+    expect(outcome.usage.totalTokens).toBe(400 + 500);
+    expect(outcome.usage.inputTokens).toBe(300 + 400);
+    expect(outcome.usage.outputTokens).toBe(100 + 100);
+  });
+
+  it('should carry the ACCUMULATED total on the error when both attempts fail', async () => {
+    openaiMock.create
+      .mockResolvedValueOnce(okResponse(undefined, {status: 'failed', ...usageOf(400)}))
+      .mockResolvedValueOnce(okResponse(undefined, {status: 'failed', ...usageOf(500)}));
+
+    const err = (await client.createJson(request).catch((e: unknown) => e)) as {
+      code: string;
+      usage?: {totalTokens: number};
+    };
+
+    expect(err.code).toBe('LlmUnavailable');
+    expect(err.usage?.totalTokens).toBe(900);
+  });
+
+  it('should keep attempt-1 spend when the RETRY throws instead of answering', async () => {
+    // The same leak by another route: the first attempt reported tokens, the second threw, and the
+    // thrown error used to carry no usage at all — so the whole reservation was refunded.
+    openaiMock.create
+      .mockResolvedValueOnce(okResponse(undefined, {status: 'failed', ...usageOf(400)}))
+      .mockRejectedValueOnce(leaky(503));
+
+    const err = (await client.createJson(request).catch((e: unknown) => e)) as {
+      code: string;
+      usage?: {totalTokens: number};
+      message: string;
+    };
+
+    expect(err.code).toBe('LlmUnavailable');
+    expect(err.usage?.totalTokens).toBe(400);
+    // Still a FIXED message — attaching usage must never re-introduce provider text (ADR 0011).
+    expect(err.message).toBe('LLM provider unavailable');
+    expect(err.message).not.toContain('zzsecretmarkerzz');
+  });
+
+  it('should report a single attempt verbatim when there is no retry (no double counting)', async () => {
+    openaiMock.create.mockResolvedValueOnce(okResponse(undefined, usageOf(500)));
+
+    const outcome = await client.createJson(request);
+
+    expect(openaiMock.create).toHaveBeenCalledTimes(1);
+    expect(outcome.usage.totalTokens).toBe(500);
+  });
+});
+
 describe('LlmClient — 429 handling (case 28)', () => {
   it('should honor a retry-after WITHIN the cap once, then succeed', async () => {
     openaiMock.create

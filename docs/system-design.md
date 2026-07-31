@@ -4,9 +4,9 @@ owner: care-team
 service: care-service
 status: stable
 diataxis: explanation
-last_verified: 2026-07-29
+last_verified: 2026-07-31
 tags: [system-design, architecture, router, explanation]
-related: [service-card, overview, adr-0001, adr-0002, adr-0003]
+related: [service-card, overview, adr-0001, adr-0002, adr-0003, adr-0010]
 ---
 
 # Care Service — System Design (router)
@@ -29,11 +29,27 @@ lifecycle), `records` (medical records + amendments + attachments), `help`, `aud
 three Identity cases). See the module specs under `docs/<module>/` and the endpoint list in
 [service-card.md](./service-card.md).
 
+**Phase-2a adds one module: `ai`** — LLM complaint parsing (`POST /ai/complaint-parses`,
+`GET /ai/inferences`), built **inside** Care rather than as the PRD's separate AI service
+([ADR 0010](./adr/0010-llm-integration-inside-care.md)). It is implemented, unit- and
+integration-tested, and manual-QA'd against the real provider. It owns one table, `ai_inferences` —
+a spend-and-outcome record holding **no raw complaint text**
+([ADR 0011](./adr/0011-no-raw-complaint-text-at-rest.md)), hard-deleted after 30 days by the
+`purge:ai` job. It is **advisory only** (never a clinical artifact, never a booking input), patient-only,
+kill-switched (`AI_ENABLED`, default off), token-budgeted fail-closed
+([ADR 0012](./adr/0012-token-budget-reserve-reconcile.md)) and circuit-broken. **The dependency edge
+is one-way** — `ai → specialties`, `ai → audit`, and nothing depends on `ai` (an architectural test
+enforces it; `/api/health` never probes the provider). Known limitations are recorded plainly in
+[architecture/future.md](./architecture/future.md) §1.1 and [ai/manual-qa.md](./ai/manual-qa.md): the
+red-flag backstop is not clinically validated, is English-only, and matches contiguous phrases only.
+
 Shared infra the modules build on: the `identity-client` + service-token exchange, the storage
 **presigner** (presigned expiring URLs, ADR 0006), the in-process **audit writer** seam,
 `requireServiceToken` (service-token-only guard on `/internal/*`), the IP/user **rate-limit**
-middleware, `withTransaction`/`knex` (service-owned transactions), and **idempotency** (Redis-backed,
-caches **2xx only**, keyed per **principal**). The 14 tables and every index are in
+middleware (plus a fail-**closed** `rateLimitStrict` sibling for the paid AI path),
+`withTransaction`/`knex` (service-owned transactions), **idempotency** (Redis-backed, caches **2xx
+only**, keyed per **principal**), and — Phase-2a — the `lib/llm-client` provider seam (the only place
+`openai` is imported). The 15 tables and every index are in
 [architecture/data-model.md](./architecture/data-model.md).
 
 ## Architecture shards
@@ -51,7 +67,7 @@ caches **2xx only**, keyed per **principal**). The 14 tables and every index are
 | [architecture/integration-and-resilience.md](./architecture/integration-and-resilience.md) | understand the Identity service-token flow and the three cross-service cases |
 | [architecture/security-and-privacy.md](./architecture/security-and-privacy.md) | understand RBAC + ownership, admin-never-clinical, 404-not-403, and audit |
 | [architecture/observability.md](./architecture/observability.md) | understand logging, correlation propagation, and health checks |
-| [architecture/future.md](./architecture/future.md) | see the Phase-2 AI service and future events (out of MVP scope) |
+| [architecture/future.md](./architecture/future.md) | see what shipped of Phase-2 AI (§1.1, inside Care), what is still deferred, and future events |
 
 ## Decisions (ADRs)
 | ADR | Decision |
@@ -65,6 +81,9 @@ caches **2xx only**, keyed per **principal**). The 14 tables and every index are
 | [adr/0007-care-nfrs-and-capacity.md](./adr/0007-care-nfrs-and-capacity.md) | Care-specific NFRs and capacity sizing (service-altitude; platform targets live in the hub) |
 | [adr/0008-care-deployment-specifics.md](./adr/0008-care-deployment-specifics.md) | Care-specific deployment specifics (service-altitude; platform topology lives in the hub) |
 | [adr/0009-doctor-supplied-meeting-link.md](./adr/0009-doctor-supplied-meeting-link.md) | consultations carry a doctor-supplied meeting link — Care integrates no video provider |
+| [adr/0010-llm-integration-inside-care.md](./adr/0010-llm-integration-inside-care.md) | Phase-2a LLM complaint parsing is a module **inside** Care, not the PRD's separate AI service (a recorded deviation, with an extraction path) |
+| [adr/0011-no-raw-complaint-text-at-rest.md](./adr/0011-no-raw-complaint-text-at-rest.md) | an AI inference persists only `input_sha256` + `input_chars` — never the complaint text, in no column, log, or audit field |
+| [adr/0012-token-budget-reserve-reconcile.md](./adr/0012-token-budget-reserve-reconcile.md) | AI spend is capped in **tokens** by a reserve→reconcile guard that fails closed, not by a request count or a post-hoc counter |
 
 ---
 _Cross-service context (Identity's contract, who-calls-whom, platform data ownership) lives in the

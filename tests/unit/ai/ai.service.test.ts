@@ -234,11 +234,21 @@ beforeEach(() => {
 });
 
 // The reservation the service must compute: every character we send (input + the instructions with
-// the injected catalog) at the cheapest plausible tokens-per-char, PLUS the full output allowance.
+// the injected catalog) at the cheapest plausible tokens-per-char FOR THAT SEGMENT'S SCRIPT, PLUS
+// the full output allowance. 4 chars/token for Latin text, 2 for majority-non-ASCII text (Arabic,
+// CJK) — one constant would systematically under-reserve the latter.
+function charsPerToken(text: string): number {
+  const chars = [...text];
+  const nonAscii = chars.filter((c) => (c.codePointAt(0) ?? 0) > 0x7f).length;
+  return nonAscii * 2 > chars.length ? 2 : 4;
+}
+
 function expectedWorstCase(normalized = NORMALIZED, catalog = CATALOG_LINES): number {
   const instructions = buildInstructions(catalog);
   return (
-    Math.ceil(([...normalized].length + instructions.length) / 4) + env.openai.maxOutputTokens
+    Math.ceil([...normalized].length / charsPerToken(normalized)) +
+    Math.ceil(instructions.length / charsPerToken(instructions)) +
+    env.openai.maxOutputTokens
   );
 }
 
@@ -349,7 +359,15 @@ describe('AiService.parseComplaint — happy path (case 1)', () => {
     // The success log carries counters and the fingerprint only.
     expect(logger.info).toHaveBeenCalledWith(
       'AI complaint parsed',
-      expect.objectContaining({inputSha256: SHA, inputChars: [...NORMALIZED].length}),
+      expect.objectContaining({
+        inputSha256: SHA,
+        inputChars: [...NORMALIZED].length,
+        // The SAME line serves the cache-hit path, so `cached` reports what happened rather than a
+        // hard-coded literal (spec §10.3).
+        cached: false,
+        responseId: 'resp_123',
+        totalTokens: 350,
+      }),
     );
   });
 
@@ -375,6 +393,50 @@ describe('AiService.parseComplaint — happy path (case 1)', () => {
       expect(['string', 'number', 'boolean']).toContain(typeof value);
     }
     expect(JSON.stringify(entry.metadata)).not.toContain('chest tightness');
+  });
+});
+
+describe('AiService.parseComplaint — the worst-case reservation is SCRIPT-AWARE (rule 6, §7.3)', () => {
+  // Arabic complaints are a first-class input (QA case E4) and tokenize at roughly 2 characters per
+  // token, not the English rule-of-thumb 4. Reserving at 4 would charge ~half of what is billed, so
+  // the BOUNDARY request could push a counter past its cap before `reconcile` corrects it.
+  const ARABIC = normalizeComplaintText('ألم في الصدر وضيق في التنفس منذ يومين مع تعرق شديد وغثيان');
+
+  it('should reserve a non-Latin complaint at 2 chars/token — strictly more than the Latin formula', async () => {
+    await service.parseComplaint(CALLER, {text: ARABIC});
+
+    const instructions = buildInstructions(CATALOG_LINES);
+    const [, reserved] = spend.reserve.mock.calls[0] as [number, number];
+    expect(reserved).toBe(expectedWorstCase(ARABIC));
+    expect(reserved).toBe(
+      Math.ceil([...ARABIC].length / 2) +
+        Math.ceil(instructions.length / 4) +
+        env.openai.maxOutputTokens,
+    );
+    // The under-reservation this closes: the old single-constant formula reserved less.
+    const latinOnlyFormula =
+      Math.ceil(([...ARABIC].length + instructions.length) / 4) + env.openai.maxOutputTokens;
+    expect(reserved).toBeGreaterThan(latinOnlyFormula);
+  });
+
+  it('should keep the 4 chars/token estimate for a Latin complaint (unchanged)', async () => {
+    await service.parseComplaint(CALLER, {text: NORMALIZED});
+
+    const instructions = buildInstructions(CATALOG_LINES);
+    expect(spend.reserve).toHaveBeenCalledWith(
+      USER_ID,
+      Math.ceil([...NORMALIZED].length / 4) +
+        Math.ceil(instructions.length / 4) +
+        env.openai.maxOutputTokens,
+    );
+  });
+
+  it('should still refund down to the provider’s real total afterwards (over-reserving is safe)', async () => {
+    await service.parseComplaint(CALLER, {text: ARABIC});
+    expect(spend.reconcile).toHaveBeenCalledWith(
+      {globalKey: 'g', userKey: 'u', reserved: expectedWorstCase(ARABIC)},
+      350,
+    );
   });
 });
 
@@ -770,6 +832,106 @@ describe('AiService.parseComplaint — the content-hash cache (case 20, rule 9)'
   it('should re-resolve the cached slug through the allow-list rather than trusting the cache', async () => {
     await service.parseComplaint(CALLER, {text: NORMALIZED});
     expect(specialties.resolveBySlug).toHaveBeenCalledWith('cardiology');
+  });
+
+  // The allow-list guarantee ("the model can never introduce an off-catalog specialty") must hold
+  // for the PERSISTED ROW too, not just for this response. Inside the 24h TTL the specialty can be
+  // renamed or deleted, so a hit can legitimately resolve to null — and the row must say so, or
+  // `GET /ai/inferences` would keep handing back a slug that is no longer in the catalog and
+  // contradict the POST for the same id (rule 13).
+  it('should PERSIST the RE-RESOLVED slug — null + slugRejected:true when the specialty is gone', async () => {
+    specialties.resolveBySlug.mockResolvedValue(null); // deleted/renamed since the entry was cached
+
+    const result = await service.parseComplaint(CALLER, {text: NORMALIZED});
+
+    const [row] = insertedRows();
+    expect(row.output).toMatchObject({
+      suggestedSpecialtySlug: null,
+      slugRejected: true,
+      cached: true,
+    });
+    // Response and row agree — and the audit entry records the rejection too.
+    expect(result.inference.output?.suggestedSpecialtySlug).toBeNull();
+    expect(result.specialty).toBeNull();
+    expect(
+      (audit.record.mock.calls[0][0] as {metadata: {slugRejected: boolean}}).metadata.slugRejected,
+    ).toBe(true);
+  });
+
+  it('should persist null + slugRejected:true when the allow-list lookup itself FAILS on a hit', async () => {
+    // `resolveSpecialty` swallows the error to null (degrade, never fail). The row must follow the
+    // same rule the fresh-parse path follows, rather than keeping the cached slug.
+    specialties.resolveBySlug.mockRejectedValue(new Error('db down'));
+
+    const result = await service.parseComplaint(CALLER, {text: NORMALIZED});
+
+    expect(result.inference.status).toBe(AiInferenceStatus.Succeeded);
+    expect(insertedRows()[0].output).toMatchObject({
+      suggestedSpecialtySlug: null,
+      slugRejected: true,
+    });
+  });
+
+  it('should persist the resolved slug with slugRejected:false when the specialty still exists', async () => {
+    const result = await service.parseComplaint(CALLER, {text: NORMALIZED});
+
+    expect(insertedRows()[0].output).toMatchObject({
+      suggestedSpecialtySlug: 'cardiology',
+      slugRejected: false,
+      cached: true,
+    });
+    expect(result.specialty).toBe(cardiology);
+  });
+
+  it('should leave slugRejected:false when the cached output proposed NO slug at all', async () => {
+    spend.readCachedOutput.mockResolvedValue({
+      output: {
+        symptoms: ['chest tightness'],
+        durationDays: 2,
+        suggestedSpecialtySlug: null,
+        urgency: AiUrgency.Soon,
+        redFlag: false,
+        slugRejected: false,
+        backstopMatched: false,
+        cached: false,
+      },
+      model: MODEL_SERVED,
+      promptVersion: COMPLAINT_PARSE_PROMPT_VERSION,
+    });
+
+    await service.parseComplaint(CALLER, {text: NORMALIZED});
+
+    expect(specialties.resolveBySlug).not.toHaveBeenCalled();
+    expect(insertedRows()[0].output).toMatchObject({
+      suggestedSpecialtySlug: null,
+      slugRejected: false,
+    });
+  });
+
+  // Spec §10.3 lists `cached` among the permitted log fields precisely so the hit rate is
+  // observable. A hit that returns before the log line makes it unmeasurable (QA counted 28 rows
+  // against 9 log lines).
+  it('should emit the outcome log with cached:true and zero tokens on a hit', async () => {
+    await service.parseComplaint(CALLER, {text: NORMALIZED});
+
+    expect(logger.info).toHaveBeenCalledWith(
+      'AI complaint parsed',
+      expect.objectContaining({
+        inputSha256: SHA,
+        inputChars: [...NORMALIZED].length,
+        status: AiInferenceStatus.Succeeded,
+        cached: true,
+        inputTokens: 0,
+        outputTokens: 0,
+        totalTokens: 0,
+        model: MODEL_SERVED,
+        promptVersion: COMPLAINT_PARSE_PROMPT_VERSION,
+      }),
+    );
+    // No provider call happened, so there is no responseId to report.
+    const [, meta] = logger.info.mock.calls[0] as [string, Record<string, unknown>];
+    expect(meta).not.toHaveProperty('responseId');
+    expectNoRawComplaintAnywhere();
   });
 
   it('should not re-write the cache entry on a hit', async () => {

@@ -4,9 +4,9 @@ owner: care-team
 service: care-service
 status: stable
 diataxis: reference
-last_verified: 2026-07-29
+last_verified: 2026-07-31
 tags: [architecture, data-model, database, reference]
-related: [scheduling-and-slots, consultations-lifecycle, medical-records]
+related: [scheduling-and-slots, consultations-lifecycle, medical-records, adr-0011]
 ---
 
 # Data Model (reference)
@@ -361,6 +361,55 @@ Append-only. Every clinical-record access and every privileged action lands here
 Indexes: `idx_audit_logs_entity_type_entity_id` `(entity_type, entity_id)` (audit trail for a resource);
 `idx_audit_logs_actor_user_id` (everything one actor did); `idx_audit_logs_created_at` `(created_at DESC)`
 (time-ordered admin read + default `created_at DESC, id DESC` keyset cursor).
+
+---
+
+## AI domain (Phase 2a)
+
+### `ai_inferences`
+The AI **spend-and-outcome** record — **not** a clinical record. Every parse attempt that reaches the
+provider (or its content-hash cache) writes exactly one row: `succeeded`, `failed`, or `refused`, with
+the provider's real token counts (a spend log of successes only would hide real cost). Pre-provider
+rejections (kill switch, admission control, budget, breaker) write **no** row.
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | `BIGSERIAL` PK | |
+| `public_id` | `UUID NOT NULL DEFAULT gen_random_uuid()` | external id — the only id that leaves the service |
+| `kind` | `VARCHAR(40) NOT NULL` | `CHECK (kind IN ('complaint_parse'))` — extensible by an append-only CHECK change |
+| `requested_by_user_id` | `BIGINT NOT NULL` | reference to Identity; **not** an FK (this table has none) |
+| `input_sha256` | `CHAR(64) NOT NULL` | SHA-256 of the **normalized** complaint, `CHECK (~ '^[0-9a-f]{64}$')`. **The complaint text is never stored** (ADR 0011) |
+| `input_chars` | `INT NOT NULL CHECK (> 0)` | code-point length of the normalized input |
+| `status` | `VARCHAR(20) NOT NULL` | `CHECK (status IN ('succeeded','failed','refused'))` |
+| `output` | `JSONB NULL` | the validated, allow-listed result only — scalars plus ≤10 bounded symptom labels |
+| `error_code` | `VARCHAR(60) NULL` | the stable error code on a non-success |
+| `red_flag` | `BOOLEAN NOT NULL` | **no default** — a safety column the writer sets explicitly on every path |
+| `model` | `VARCHAR(60) NOT NULL` | the model the provider **actually served**, not the configured name |
+| `prompt_version` | `VARCHAR(20) NOT NULL` | so an output stays attributable to an exact prompt |
+| `input_tokens` / `output_tokens` | `INT NOT NULL CHECK (>= 0)` | durable actual spend; `0` on a cache hit or a pre-provider failure |
+| `latency_ms` | `INT NOT NULL CHECK (>= 0)` | |
+| `created_at` | `TIMESTAMPTZ NOT NULL DEFAULT now()` | server-authoritative; the retention scan key |
+
+Two **biconditional** CHECKs make an incoherent row unrepresentable:
+`(status = 'succeeded') = (output IS NOT NULL)` and `(status = 'succeeded') = (error_code IS NULL)`.
+
+Indexes: `uq_ai_inferences_public_id` (external addressing);
+`idx_ai_inferences_requested_by_user_id_created_at` `(requested_by_user_id, created_at DESC, id DESC)`
+— the only list path, the own-history keyset read, with `id` in the index so the tie-break is
+index-ordered (`requested_by_user_id` deliberately has no standalone index);
+`idx_ai_inferences_created_at` (the retention purge scan + day-bounded spend rollups);
+`idx_ai_inferences_input_sha256` (duplicate-content spend forensics — **not** unique: the same
+fingerprint legitimately recurs across users and days).
+
+**No `updated_at`, no `deleted_at`, no FKs.** The row is append-only, and retention requires a **real**
+delete — a soft delete would keep the fingerprint forever and defeat the 30-day window. This is a
+deliberate, documented exception to the soft-delete rule, which applies to profiles and records
+(ADR 0011); `npm run purge:ai` hard-deletes past `AI_RETENTION_DAYS`.
+
+> The keyset cursor for this table is built from `to_char(created_at AT TIME ZONE 'UTC', …'.US"Z"')`
+> — **microsecond** text taken from SQL, not from the entity's JS `Date` (which is
+> millisecond-only and silently dropped rows inside the same millisecond). See `ai/tasks.md`
+> deviation 12; the same pattern in the Phase-1 repositories is tracked as issue #22.
 
 ---
 

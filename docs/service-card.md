@@ -3,7 +3,7 @@ title: Care Service — Service Card
 owner: care-team
 service: care-service
 status: stable
-last_verified: 2026-07-29
+last_verified: 2026-07-31
 tags: [service-card, catalog]
 related: [index, runbook, system-design]
 sync_to_hub: catalog/care-service.card.md
@@ -23,7 +23,7 @@ sync_to_hub: catalog/care-service.card.md
 | **Status** | active |
 | **Tier** | 1 (sync, critical path — search/booking hot paths) |
 | **Runtime** | Node.js + TypeScript, Express v5; deployed on AWS ECS Fargate behind an ALB (autoscaled on request/concurrency) |
-| **Datastore** | PostgreSQL Multi-AZ (own schema, `btree_gist` overlap exclusion) + read replica, Redis (idempotency, cached availability, profile hydration), object storage (S3) for files |
+| **Datastore** | PostgreSQL Multi-AZ (own schema, `btree_gist` overlap exclusion) + read replica, Redis (idempotency, cached availability, profile hydration, **AI token budgets / content-hash cache / breaker mirror**), object storage (S3) for files |
 | **Scale target** | ~3,000 doctors · ~3,000 bookings/day · ~300 peak concurrent consultations — read/query-bound (see [architecture/capacity.md](./architecture/capacity.md)) |
 
 ## Responsibilities
@@ -33,15 +33,24 @@ help content. Computes availability per
 request (**slots are never stored**) and guarantees a doctor can never be double-booked. Holds only
 `user_id` **references** to Identity — never a password, never a token, never an Identity DB read.
 
+As of **Phase 2a** it also hosts one **LLM** surface: free-text complaint parsing into an advisory
+routing hint. It is **kill-switched** (`AI_ENABLED`, default off), token-budgeted, circuit-broken,
+and **no other Care path depends on it** — see
+[adr/0010-llm-integration-inside-care.md](./adr/0010-llm-integration-inside-care.md).
+
 **Status:** Phase-1 complete — all 11 domain modules built, review-clean, unit-tested (integration +
 manual-QA pending live infra): specialties, doctors (onboarding/self-service), doctors-discovery,
 admin, schedules, patients, consultations, records, help, audit, internal (+ `lib/identity-client`).
+**Phase-2a complete** — the `ai` module (LLM complaint parsing) is built, unit- and
+integration-tested, and manual-QA'd against the real provider.
 
 ## Data owned
 Profiles & credentials: `doctor_profiles`, `verification_documents`, `patient_profiles`.
 Catalog & schedule: `specialties`, `doctor_specialties`, `working_hours`, `schedule_exceptions`,
 `consultation_types`. Consultations & clinical: `consultations`, `medical_records`,
-`medical_record_amendments`, `record_attachments`. Content & audit: `help_articles`, `audit_logs`. See
+`medical_record_amendments`, `record_attachments`. Content & audit: `help_articles`, `audit_logs`.
+AI (Phase 2a): `ai_inferences` — a spend-and-outcome record, **hard-deleted after 30 days**, holding
+**no raw complaint text** (only `input_sha256` + `input_chars`; ADR 0011). See
 [architecture/data-model.md](./architecture/data-model.md).
 
 ## Endpoints (live)
@@ -60,6 +69,7 @@ Full contract in [`contracts/openapi.yaml`](../contracts/openapi.yaml) (the sour
 | **Records** | `POST /consultations/{id}/record` · `GET /records/{id}` · `PATCH /records/{id}` · `GET /records/{id}/amendments` · `POST /records/{id}/attachments/upload-url` · `POST /records/{id}/attachments` · `DELETE /records/{id}/attachments/{aid}` |
 | **Help** | `GET /help-articles` · `GET /help-articles/{id}` (public) · `POST /help-articles` · `PATCH /help-articles/{id}` · `DELETE /help-articles/{id}` (admin) |
 | **Audit** | `GET /audit-logs` (admin) |
+| **AI (Phase-2a)** | `POST /ai/complaint-parses` · `GET /ai/inferences` (patient-only; advisory, never clinical) |
 | **Internal (S2S)** | `GET /internal/doctors/{userId}/summary` (service-token only) |
 | **Health** | `GET /api/health` (DB + Redis) |
 
@@ -69,14 +79,18 @@ Full contract in [`contracts/openapi.yaml`](../contracts/openapi.yaml) (the sour
 | API (read) | Identity `GET /internal/users?ids=` | batch profile hydration for search/lists | **degrade, never fail** — placeholder name; booking must never break |
 | API (write) | Identity `PATCH /internal/users/:id/status` → active/rejected | verification unlock (Case 1) | synchronous, required |
 | API (write) | Identity `PATCH /internal/users/:id/status` → suspended | suspension revokes sessions (Case 3) | **must NOT degrade** — retry until success + alert |
+| API (write) | **OpenAI Responses API** — `POST {OPENAI_BASE_URL}/responses` (Phase-2a) | complaint parsing (advisory routing hint) | **degrade visibly** — `503 AiDisabled`/`AiUnavailable` in the shared envelope; kill-switched, token-budgeted (fail-closed), circuit-broken, 10s timeout + one bounded retry, `store:false`. **No core path depends on it** and `/api/health` never probes it |
 
 All Identity calls use a short-lived scoped **service token**, 2s timeout + retry/backoff, and
 propagate `correlationId`. JWTs are validated locally against Identity's shared **public key**.
+The OpenAI call is **not** a service-token call and carries no user identity — only `sha256(userId)`
+as an abuse signal; the SDK is confined to `src/lib/llm-client/`.
 
 ## Emits
 | Event | When |
 |---|---|
 | _(none — MVP)_ | Async notifications and events are a future iteration; see [architecture/future.md](./architecture/future.md). |
+| _(none — AI red flags)_ | An emergency-level complaint parse escalates by **flag + audit entry + a `warn` log only**. There is no notification service, so **no human is automatically paged**. |
 
 ## Contracts
 - HTTP: [`contracts/openapi.yaml`](../contracts/openapi.yaml) (public + `/internal/*`)

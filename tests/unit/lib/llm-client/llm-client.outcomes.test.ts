@@ -189,8 +189,11 @@ describe('LlmClient.createJson — outcome mapping (ai spec §4.3)', () => {
     it('should throw when status is "failed"', async () => {
       openaiMock.create.mockResolvedValue(okResponse(VALID_OUTPUT, {status: 'failed'}));
       const err = await expectLlmError('LlmUnavailable');
-      // The refund needs the provider's own numbers even for a failed response.
-      expect(err.usage?.totalTokens).toBe(331);
+      // The refund needs the provider's own numbers even for a failed response — and for ALL the
+      // attempts it billed. A `status:'failed'` response is retried once, so this mock produced two
+      // billed attempts of 331 tokens each; reporting only the last would under-count real spend.
+      expect(openaiMock.create).toHaveBeenCalledTimes(2);
+      expect(err.usage?.totalTokens).toBe(331 * 2);
     });
 
     it('should throw when the response carries an `error` object', async () => {
