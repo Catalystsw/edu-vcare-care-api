@@ -51,7 +51,17 @@ _Branch: `feat/ai-llm-complaint-parsing` • Tracking issue: **#21**_
 - [x] (retention) `scripts/purge-ai-inferences.ts` + `"purge:ai"` npm script (§15)
 - [x] (typecheck) `npm run typecheck` green
 - [ ] (tests) unit §16.1 cases 1–31 + integration §16.2  ← handed to /write-tests
-- [ ] (manual-qa) CURL smoke (§18 step 11, sub-cases a–h)  ← handed to /manual-qa
+- [x] (manual-qa) CURL smoke (§18 step 11, sub-cases a–h) — [manual-qa.md](./manual-qa.md) +
+      [`scripts/curl-test-ai.sh`](../../scripts/curl-test-ai.sh). 50 pass / 1 fail / 8 not-verified,
+      8 real provider calls, 6 662 tokens. (a) happy path ✅ · (b) schema accepted — no
+      `invalid_schema` on any of the 9 provider calls ✅ · (c) injection ✅ · (d) model red flag ✅ ·
+      (e) backstop-only red flag ✅ (and a false fire) · (f) over-budget ✅ (429 user / 503 global,
+      via a pre-loaded counter — no spend) · (g) `AI_ENABLED=false` **not verified** (the server
+      could not be restarted) · (h) `GET /ai/inferences` with real token counts ✅.
+      **Three findings — see manual-qa.md:** F-1 malformed JSON ⇒ 500 without `correlationId`
+      (repo-wide, pre-existing); **F-2 `npm run purge:ai` crashes — missing `reflect-metadata`, so
+      retention (rule 22) cannot run**; F-3 the red-flag backstop's paraphrase gap / false fires /
+      Arabic gap, now measured.
 - [ ] (docs) contract additions (§17.1), ADRs 0010–0012, service-card, INDEX, runbook, future.md  ← handed to /update-docs
 
 ## As-built deviations from the spec
@@ -110,6 +120,54 @@ _Branch: `feat/ai-llm-complaint-parsing` • Tracking issue: **#21**_
 11. **`response.status` missing ⇒ treated as unavailable, not as completed.** The SDK types `status` as
     optional. Guessing "completed" would let a truncated body be parsed, which §4.3 forbids absolutely,
     so an absent status is a clean `503` instead.
+12. **The keyset cursor carries MICROSECOND precision, taken from SQL text — not from the entity's
+    `Date`.** *(Defect found by the test author, confirmed against Postgres, fixed here.)*
+
+    **The bug.** `created_at TIMESTAMPTZ DEFAULT NOW()` stores **microseconds**, but the `pg` driver
+    parses `timestamptz` into a JS `Date`, which holds only **milliseconds** — so the microseconds were
+    already gone before `last.createdAt.toISOString()` ever ran. Page 2 then asked for
+    `(created_at, id) < ('…T09:00:00.456Z', 7)`, and a row at `…09:00:00.456789` compares **greater**
+    than that truncated value, so the tuple comparison never reached the `id` tie-break and the row was
+    dropped from the caller's own history **permanently**. Measured: 4 rows inside one millisecond,
+    `limit=2` ⇒ 2 rows returned, 2 silently lost.
+
+    **The fix** (`repository/ai-inference.repository.ts`): the list projection gains one computed
+    column, `to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS created_at_us`,
+    and the cursor is built from **that raw text** rather than from the entity. `AT TIME ZONE 'UTC'`
+    pins the rendering to UTC regardless of session timezone, `.US` is the full 6-digit microsecond
+    field, and the quoted `T`/`Z` make it an unambiguous ISO-8601 instant.
+
+    **Lossless in both directions**, verified in the test DB across the awkward cases — `.456789`,
+    `.123100` (trailing zero), `.000001`, a whole second (`.000000`), `23:59:59.999999`, and under a
+    non-UTC session timezone (`Asia/Riyadh`): `to_char(...)::timestamptz = created_at` is `t` for every
+    one. The API response is unchanged — `createdAt` in the DTO is still millisecond ISO-8601; only the
+    opaque cursor carries the extra precision.
+
+    **Still index-backed.** `EXPLAIN (ANALYZE, BUFFERS)` over 20,000 seeded rows:
+    `Index Scan using idx_ai_inferences_requested_by_user_id_created_at`, with
+    `Index Cond: ((requested_by_user_id = …) AND (ROW(created_at, id) < ROW(…::timestamptz, …::bigint)))`
+    — the row comparison is an **Index Cond, not a Filter**, there is no Sort node, and it read 26
+    buffers in 1.4 ms. The casts are on the **parameters**, never the columns (a `created_at::text`
+    cast is exactly what would have degraded this to a sequential scan); `to_char` sits in the SELECT
+    list only, so it is evaluated for at most `limit+1` rows and cannot affect plan selection.
+
+    **Why full precision rather than keying on `id` alone.** `NOW()` is *transaction-start* time, so
+    under concurrency `created_at` is **not** monotonic with `id`: a transaction that began earlier can
+    commit its insert later, giving a higher `id` an earlier `created_at`. Ordering by `id DESC` alone
+    would therefore diverge from the `created_at DESC, id DESC` order that the spec (§3.2, §8 rule 18),
+    the index and the tests all document — trading a visible bug for a silent ordering change. Full
+    precision keeps the stated ordering exactly.
+
+    **Also hardened while here:** `decodeCursor` now *validates* the decoded values (ISO-8601 UTC with
+    0–6 fractional digits; `id` a safe positive integer) instead of only type-checking them. The
+    timestamp is interpolated into a `::timestamptz` cast, so an unvalidated string would have reached
+    Postgres and raised a `22007` → **500**, where the contract promises **400 InvalidCursor**.
+
+    **Scope note:** the same `toISOString()` cursor pattern exists in the `audit`, `consultations`,
+    `doctors` and `records` repositories, and `lib/http/pagination/cursor-pagination.ts` is worse
+    (`String(value)` on a `Date`, giving second precision). Those are real pre-existing Phase-1 issues
+    but are **deliberately left untouched** — out of this PR's scope and tracked separately by the
+    coordinator.
 
 ## Verified by hand (no real OpenAI call was ever made)
 Against a loopback stub provider and a local Redis, before hand-off to /write-tests:

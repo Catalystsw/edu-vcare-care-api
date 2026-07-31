@@ -87,9 +87,22 @@ export interface AiInferenceRow {
   created_at: Date;
 }
 
+// The list projection adds one computed column: `created_at` rendered as MICROSECOND-precision text.
+//
+// WHY: `pg` parses `timestamptz` into a JS `Date`, which only holds MILLISECONDS, so the microseconds
+// Postgres actually stored are already gone by the time the row reaches JS. A cursor built from that
+// `Date` is therefore truncated, and every row inside the truncated millisecond compares GREATER than
+// the cursor — the `(created_at, id)` tie-break never runs and those rows vanish from the caller's own
+// history. The raw text is the only lossless way to get the stored value back out.
+export interface AiInferenceListRow extends AiInferenceRow {
+  created_at_us: string; // 'YYYY-MM-DDTHH:MM:SS.ffffffZ'
+}
+
 // Keyset cursor over the FIXED (created_at DESC, id DESC) ordering — the only indexed sort.
 export interface AiInferenceCursor {
-  createdAt: string; // ISO-8601
+  // ISO-8601 UTC with MICROSECOND precision ('2026-07-20T09:00:00.456789Z') — the full precision
+  // Postgres stores. NEVER `Date#toISOString()`, which silently truncates to milliseconds.
+  createdAt: string;
   id: number;
 }
 

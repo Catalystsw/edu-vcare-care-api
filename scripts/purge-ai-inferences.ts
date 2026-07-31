@@ -17,6 +17,10 @@
  * unexpected failure (DB unreachable, SQL error) · 2 invalid arguments or config. "0 rows to purge"
  * is NEVER a non-zero exit — otherwise the cron alerts on every quiet day.
  */
+// MUST be first: this standalone script pulls in `lib/logger`, which imports tsyringe's
+// `@injectable`. tsyringe throws "requires a reflect polyfill" at import time without this —
+// the server gets it from src/server.ts, but a script has no such entry point.
+import 'reflect-metadata';
 import {randomUUID} from 'node:crypto';
 import {estimateCostUsd} from '../src/app/ai/cost';
 import {

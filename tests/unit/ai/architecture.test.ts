@@ -1,0 +1,139 @@
+import {readFileSync, readdirSync, statSync} from 'node:fs';
+import path from 'node:path';
+
+// Unit (architectural — case 31, ai spec §13.3, BINDING): no Care core path may depend on the ai
+// module or on the provider seam. This is not stylistic: it is the reason a provider outage, a spend
+// cap or a kill switch can never affect discovery, booking, schedules, records or /api/health.
+//
+// The assertion is a source scan, deliberately scoped to `src/app/**` and `src/lib/**` as §16.1 words
+// it, with two named exceptions (the mount and the DI registration). `scripts/purge-ai-inferences.ts`
+// is a THIRD legitimate importer of `src/app/ai/**` — §15.2 requires SQL to stay in the repository
+// layer, so the retention job must import that repository. It is a cron entry point, not a core
+// request path, and is therefore outside the scanned roots by design (docs/ai/tasks.md, note for
+// case 31).
+const SRC = path.resolve(__dirname, '../../../src');
+
+const ALLOWED_AI_IMPORTERS = new Set([
+  path.join(SRC, 'routes.ts'), // the mount
+  path.join(SRC, 'lib/di/container.ts'), // the registration
+]);
+
+const ALLOWED_LLM_IMPORTERS = new Set([
+  path.join(SRC, 'lib/di/container.ts'),
+  path.join(SRC, 'app/ai/service/ai.service.ts'),
+]);
+
+function tsFilesUnder(dir: string): string[] {
+  const out: string[] = [];
+  for (const entry of readdirSync(dir)) {
+    const full = path.join(dir, entry);
+    if (statSync(full).isDirectory()) {
+      out.push(...tsFilesUnder(full));
+    } else if (full.endsWith('.ts')) {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+const APP_AND_LIB = [
+  ...tsFilesUnder(path.join(SRC, 'app')),
+  ...tsFilesUnder(path.join(SRC, 'lib')),
+  path.join(SRC, 'routes.ts'),
+  path.join(SRC, 'app.ts'),
+  path.join(SRC, 'server.ts'),
+];
+
+// Any import/require whose specifier resolves into the given source subtree.
+function importsFrom(file: string, subtree: 'ai' | 'llm-client'): boolean {
+  const source = readFileSync(file, 'utf8');
+  const pattern =
+    subtree === 'ai'
+      ? /(?:from|require\()\s*['"]([^'"]*\/app\/ai\/[^'"]*|[^'"]*\.\.\/ai\/[^'"]*)['"]/g
+      : /(?:from|require\()\s*['"]([^'"]*llm-client[^'"]*)['"]/g;
+  for (const match of source.matchAll(pattern)) {
+    const specifier = match[1];
+    // Resolve relative to the importing file and check the target is inside the subtree.
+    const resolved = specifier.startsWith('.')
+      ? path.resolve(path.dirname(file), specifier)
+      : specifier;
+    const marker = subtree === 'ai' ? path.join(SRC, 'app', 'ai') : 'llm-client';
+    if (resolved.includes(marker)) return true;
+  }
+  return false;
+}
+
+describe('architecture — nothing in Care core depends on the ai module (case 31)', () => {
+  it('should find no importer of src/app/ai/** outside the module, the mount and the DI container', () => {
+    const offenders = APP_AND_LIB.filter(
+      (file) =>
+        !file.startsWith(path.join(SRC, 'app', 'ai')) &&
+        !ALLOWED_AI_IMPORTERS.has(file) &&
+        importsFrom(file, 'ai'),
+    ).map((file) => path.relative(SRC, file));
+
+    expect(offenders).toEqual([]);
+  });
+
+  it('should find no importer of src/lib/llm-client/** except AiService and the DI container', () => {
+    const offenders = APP_AND_LIB.filter(
+      (file) =>
+        !file.startsWith(path.join(SRC, 'lib', 'llm-client')) &&
+        !ALLOWED_LLM_IMPORTERS.has(file) &&
+        importsFrom(file, 'llm-client'),
+    ).map((file) => path.relative(SRC, file));
+
+    expect(offenders).toEqual([]);
+  });
+
+  it('should import the `openai` SDK in exactly ONE file — the provider seam', () => {
+    const importers = [...tsFilesUnder(path.join(SRC, 'app')), ...tsFilesUnder(path.join(SRC, 'lib'))]
+      .filter((file) => /(?:from|require\()\s*['"]openai['"]/.test(readFileSync(file, 'utf8')))
+      .map((file) => path.relative(SRC, file));
+
+    expect(importers).toEqual(['lib/llm-client/llm-client.ts']);
+  });
+
+  it('should have NO module other than ai referencing the AI_SERVICE / AI_SPEND_GUARD tokens', () => {
+    const offenders = APP_AND_LIB.filter(
+      (file) => !file.startsWith(path.join(SRC, 'app', 'ai')) && !ALLOWED_AI_IMPORTERS.has(file),
+    )
+      .filter((file) => {
+        const source = readFileSync(file, 'utf8');
+        return /\bAI_SERVICE\b|\bAI_SPEND_GUARD\b/.test(source);
+      })
+      .map((file) => path.relative(SRC, file));
+
+    expect(offenders).toEqual([]);
+  });
+
+  it('should keep /api/health free of any AI or provider probe (AI availability is not readiness)', () => {
+    const healthFiles = tsFilesUnder(path.join(SRC, 'app', 'health'));
+    expect(healthFiles.length).toBeGreaterThan(0);
+    for (const file of healthFiles) {
+      const source = readFileSync(file, 'utf8');
+      expect(source).not.toMatch(/llm-client|openai|breaker|app\/ai/i);
+    }
+  });
+
+  it('should keep AI output out of every clinical write path (advisory, never clinical — rule 1)', () => {
+    for (const module of ['records', 'consultations']) {
+      for (const file of tsFilesUnder(path.join(SRC, 'app', module))) {
+        const source = readFileSync(file, 'utf8');
+        expect(source).not.toMatch(/app\/ai|llm-client|ai_inferences/);
+      }
+    }
+  });
+
+  it('should write to exactly one table from the ai module: ai_inferences (+ audit via the service)', () => {
+    const tables = new Set<string>();
+    for (const file of tsFilesUnder(path.join(SRC, 'app', 'ai'))) {
+      const source = readFileSync(file, 'utf8');
+      for (const match of source.matchAll(/conn\(['"]([a-z_]+)['"]\)|FROM\s+([a-z_]+)/g)) {
+        const table = match[1] ?? match[2];
+        if (table) tables.add(table);
+      }
+    }
+    expect([...tables]).toEqual(['ai_inferences']);
+  });
+});

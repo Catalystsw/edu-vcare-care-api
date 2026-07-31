@@ -4,6 +4,7 @@ import {AiInference} from '../entity/ai-inference.entity';
 import {InvalidCursorError} from '../errors';
 import type {
   AiInferenceCursor,
+  AiInferenceListRow,
   AiInferencePageParams,
   AiInferenceRow,
   NewAiInference,
@@ -53,11 +54,32 @@ function toEntity(row: AiInferenceRow): AiInference {
   });
 }
 
+// `created_at` rendered as LOSSLESS microsecond-precision UTC text, aliased alongside the normal
+// projection. This exists because the `pg` driver parses `timestamptz` into a JS `Date`, which holds
+// only MILLISECONDS — so `row.created_at.toISOString()` cannot round-trip a value Postgres stored to
+// the microsecond, and a cursor built from it silently drops every row inside that millisecond.
+//
+// `AT TIME ZONE 'UTC'` pins the rendering to UTC regardless of the session timezone; `.US` is the
+// 6-digit microsecond field; the quoted `T`/`Z` make the result an unambiguous ISO-8601 UTC instant
+// that Postgres parses back to the EXACT same value.
+//
+// It sits in the SELECT list, never in the WHERE clause, so it is evaluated only for the (at most
+// limit+1) rows actually returned and cannot affect index selection.
+const CREATED_AT_US_SQL = `to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS created_at_us`;
+
+// Accepts ISO-8601 UTC with 0-6 fractional digits — what `CREATED_AT_US_SQL` emits, plus the
+// millisecond form older in-flight cursors carry.
+const CURSOR_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$/;
+
 // Opaque keyset cursor over the fixed (created_at DESC, id DESC) ordering.
 function encodeCursor(cursor: AiInferenceCursor): string {
   return Buffer.from(JSON.stringify(cursor), 'utf8').toString('base64url');
 }
 
+// The decoded shape is VALIDATED, not just type-checked: `createdAt` is interpolated into a
+// `::timestamptz` cast, so an unvalidated string would reach Postgres and raise a 22007 (a 500)
+// instead of the 400 InvalidCursor the contract promises. `id` must be a safe positive integer for
+// the same reason.
 function decodeCursor(raw: string): AiInferenceCursor {
   try {
     const parsed = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8')) as unknown;
@@ -65,7 +87,9 @@ function decodeCursor(raw: string): AiInferenceCursor {
       parsed &&
       typeof parsed === 'object' &&
       typeof (parsed as AiInferenceCursor).createdAt === 'string' &&
-      typeof (parsed as AiInferenceCursor).id === 'number'
+      CURSOR_TIMESTAMP.test((parsed as AiInferenceCursor).createdAt) &&
+      Number.isSafeInteger((parsed as AiInferenceCursor).id) &&
+      (parsed as AiInferenceCursor).id > 0
     ) {
       return parsed as AiInferenceCursor;
     }
@@ -120,25 +144,37 @@ export async function listAiInferencesByUser(
 ): Promise<Page<AiInference>> {
   const query = conn('ai_inferences')
     .select(AI_INFERENCE_COLUMNS)
+    .select(conn.raw(CREATED_AT_US_SQL))
     .where('requested_by_user_id', userId);
 
   if (page.cursor) {
     const {createdAt, id} = decodeCursor(page.cursor);
     // Row-value keyset: everything strictly "older" in the (created_at DESC, id DESC) order.
-    query.whereRaw('(created_at, id) < (?, ?)', [createdAt, id]);
+    //
+    // The casts are on the PARAMETERS, never on the columns — `created_at`/`id` stay bare, so the
+    // comparison remains index-backed by idx_ai_inferences_requested_by_user_id_created_at. Casting a
+    // column here (e.g. `created_at::text`) is exactly what would turn this into a sequential scan.
+    // Being explicit also removes any reliance on Postgres inferring an unknown parameter's type
+    // inside a row-wise comparison.
+    query.whereRaw('(created_at, id) < (?::timestamptz, ?::bigint)', [createdAt, id]);
   }
 
   query.orderBy('created_at', 'desc').orderBy('id', 'desc').limit(page.limit + 1);
 
-  const rows = (await query) as AiInferenceRow[];
+  const rows = (await query) as AiInferenceListRow[];
 
   const hasMore = rows.length > page.limit;
-  const data = (hasMore ? rows.slice(0, page.limit) : rows).map(toEntity);
+  const pageRows = hasMore ? rows.slice(0, page.limit) : rows;
+  const data = pageRows.map(toEntity);
 
   let nextCursor: string | null = null;
-  if (hasMore && data.length > 0) {
-    const last = data[data.length - 1];
-    nextCursor = encodeCursor({createdAt: last.createdAt.toISOString(), id: last.id});
+  if (hasMore && pageRows.length > 0) {
+    // The cursor is built from the RAW microsecond text, not from the entity's `Date`. The entity's
+    // `createdAt` has already lost the microseconds (`pg` → JS `Date` is millisecond-precision), so
+    // `last.createdAt.toISOString()` would truncate the cursor and skip every row that shares the
+    // truncated millisecond — the tuple comparison would never reach the `id` tie-break.
+    const last = pageRows[pageRows.length - 1];
+    nextCursor = encodeCursor({createdAt: last.created_at_us, id: Number(last.id)});
   }
 
   return {data, meta: {nextCursor, hasMore, count: data.length}};
