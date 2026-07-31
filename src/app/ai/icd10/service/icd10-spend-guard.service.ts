@@ -7,11 +7,12 @@ import {redis} from '../../../../lib/redis/redis';
 import {withTimeout} from '../../../../pkg/utils/promise';
 import {toMs, toSeconds, utcDateKey} from '../../../../pkg/utils/time';
 import {
+  Icd10AskDailyTokenBudgetExceededError,
   Icd10DailyTokenBudgetExceededError,
   Icd10GlobalTokenBudgetExceededError,
   Icd10SpendGuardUnavailableError,
 } from '../errors';
-import type {TokenReservation} from '../types';
+import type {Icd10Surface, TokenReservation} from '../types';
 
 // The sub-module's single Redis seam (docs/icd10/spec.md §7): the embedding token budget and the
 // query-embedding cache.
@@ -33,18 +34,76 @@ const REDIS_OP_TIMEOUT_MS = toMs(1, 's');
 // actual and the budget can never be overshot by the boundary request.
 export const WORST_CASE_QUERY_TOKENS = 120;
 
+// Worst case for one RAG call: instructions + 10 rendered candidates + a 1,000-char note + the
+// bounded answer. Deliberately generous — a reservation that is too SMALL lets the boundary request
+// overshoot the budget, which is the one direction that must not happen.
+// DERIVED, not a literal: instructions + rendered candidates + the note + the bounded answer, with
+// headroom for the client's one accumulated retry. A hard-coded 4,000 under-charged at the schema
+// maxima (25 candidates x 2,000 output tokens), which is the one direction a reservation must never
+// be wrong in — the boundary request would overshoot the daily budget.
+export function worstCaseAskTokens(_queryChars = 0): number {
+  const PROMPT_OVERHEAD = 600;
+  const TOKENS_PER_CANDIDATE = 40;
+  const NOTE_TOKENS = 400;
+  const RETRY_FACTOR = 2;
+  return (
+    (PROMPT_OVERHEAD + env.icd10.askCandidates * TOKENS_PER_CANDIDATE + NOTE_TOKENS + env.icd10.askMaxOutputTokens) *
+    RETRY_FACTOR
+  );
+}
+
+// Per-surface key family, worst case and budgets. `budgets()` is a function, not a value, so the
+// env is read at reserve time rather than frozen at module load.
+const SURFACES = {
+  search: {
+    family: 'tok',
+    // ~2 chars per token is a deliberate over-estimate (English averages ~4), so the reservation
+    // stays >= actual even for CJK text, which tokenizes far denser than Latin script.
+    worstCase: (queryChars: number) => Math.max(WORST_CASE_QUERY_TOKENS, Math.ceil(queryChars / 2) + 40),
+    budgets: () => ({
+      global: env.embeddings.globalDailyTokenBudget,
+      user: env.embeddings.userDailyTokenBudget,
+    }),
+  },
+  ask: {
+    family: 'asktok',
+    worstCase: worstCaseAskTokens,
+    budgets: () => ({
+      global: env.icd10.askGlobalDailyTokenBudget,
+      user: env.icd10.askUserDailyTokenBudget,
+    }),
+  },
+} as const;
+
 @injectable()
 export class Icd10SpendGuardService {
   constructor(@inject(TOKENS.Logger) private readonly logger: Logger) {}
 
   // Charge the worst case to both counters in one MULTI, then check the returned totals. Reserving
   // BEFORE the call is what makes the budget a bound rather than an observation.
-  async reserve(userId: number): Promise<TokenReservation> {
+  //
+  // `surface` gives each ICD-10 feature its OWN key family and budgets. Search spends ~20 embedding
+  // tokens per call; ask spends ~2,000 chat tokens. Sharing one counter would let a handful of ask
+  // calls exhaust a doctor's search quota for the day, taking down the cheap feature to pay for the
+  // expensive one.
+  //
+  // `queryChars` sizes the SEARCH reservation to the text actually being embedded. The flat 120 was
+  // justified by /search's 200-char DTO cap — but the ask path routes a 1,000-char clinical note
+  // through the same retrieval call, where 120 under-reserves by roughly half. Under-reserving is
+  // the one direction the whole reserve-before-call design exists to prevent.
+  async reserve(
+    userId: number,
+    surface: Icd10Surface = 'search',
+    queryChars = 0,
+  ): Promise<TokenReservation> {
     const day = utcDateKey();
+    const {family, worstCase} = SURFACES[surface];
+    const reserved = worstCase(queryChars);
     const reservation: TokenReservation = {
-      globalKey: `icd10:tok:global:${day}`,
-      userKey: `icd10:tok:user:${userId}:${day}`,
-      reserved: WORST_CASE_QUERY_TOKENS,
+      globalKey: `icd10:${family}:global:${day}`,
+      userKey: `icd10:${family}:user:${userId}:${day}`,
+      reserved,
+      surface,
     };
 
     let globalTotal: number;
@@ -75,15 +134,18 @@ export class Icd10SpendGuardService {
     }
 
     // Both rejections release the reservation first, so a rejected request leaves no residue.
-    if (globalTotal > env.embeddings.globalDailyTokenBudget) {
+    const budgets = SURFACES[surface].budgets();
+    if (globalTotal > budgets.global) {
       await this.release(reservation);
-      this.logger.warn('ICD-10 global daily embedding budget exceeded', {globalTotal});
+      this.logger.warn('ICD-10 global daily token budget exceeded', {surface, globalTotal});
       throw Icd10GlobalTokenBudgetExceededError;
     }
-    if (userTotal > env.embeddings.userDailyTokenBudget) {
+    if (userTotal > budgets.user) {
       await this.release(reservation);
-      this.logger.warn('ICD-10 user daily embedding budget exceeded', {userId, userTotal});
-      throw Icd10DailyTokenBudgetExceededError;
+      this.logger.warn('ICD-10 user daily token budget exceeded', {surface, userId, userTotal});
+      // Surface-specific, so a client that is out of assistant quota can tell that plain search
+      // still works — which is the whole reason the two counters are separate.
+      throw surface === 'ask' ? Icd10AskDailyTokenBudgetExceededError : Icd10DailyTokenBudgetExceededError;
     }
     return reservation;
   }

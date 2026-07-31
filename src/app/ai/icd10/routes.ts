@@ -25,6 +25,36 @@ export const icd10Routes = Router();
 // No idempotency middleware (a GET writes nothing) and no audit write (it touches no record).
 // Both limiters FAIL CLOSED: an endpoint that can spend money must not become unmetered when Redis
 // blinks. The user layer runs first so one abusive account cannot consume the shared IP budget.
+// POST /ai/icd10/ask — the Phase-2c RAG layer (docs/icd10/spec.md §5b).
+//
+// Same guard chain as /search, with a TIGHTER rate limit: every call reaches the provider (there is
+// no answer cache) and spends ~100x the tokens of a search, so this limiter is the real spend valve.
+//
+// No idempotency middleware: nothing is written, so there is nothing to replay.
+icd10Routes.post(
+  '/ask',
+  authenticate,
+  restrictTo('doctor', 'admin'),
+  // `icd10:ask:rpm`, NOT `icd10:rpm`. rateLimitStrict builds its key as `<keyPrefix>:<bucket>` and
+  // an explicit keyPrefix DISCARDS the limiter name (lib/http/rate-limit-strict.ts), so sharing the
+  // search prefix would put both endpoints in one bucket: ten searches would consume the entire ask
+  // allowance, and the tighter of the two caps would silently govern both.
+  rateLimitStrict('icd10-ask-user', {
+    windowMs: toMs(1, 'm'),
+    max: env.icd10.askUserRpm,
+    keyBy: 'user',
+    keyPrefix: 'icd10:ask:rpm',
+  }),
+  rateLimitStrict('icd10-ask-ip', {
+    windowMs: toMs(1, 'm'),
+    max: env.icd10.ipRpm,
+    keyBy: 'ip',
+    keyPrefix: 'icd10:ask:rpm',
+  }),
+  (req: Request, res: Response, next: NextFunction) =>
+    container.resolve<Icd10Controller>(ICD10_CONTROLLER).ask(req, res, next),
+);
+
 icd10Routes.get(
   '/search',
   authenticate,

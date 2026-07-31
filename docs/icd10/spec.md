@@ -1,12 +1,12 @@
 ---
-title: "ICD-10 module — Spec (Phase 2b: embeddings + semantic search)"
+title: "ICD-10 module — Spec (Phase 2b: embeddings + search · Phase 2c: RAG)"
 owner: care-team
 service: care-service
 module: icd10
 status: approved
 diataxis: reference
 last_verified: 2026-07-31
-tags: [module, icd10, embeddings, pgvector, semantic-search, phase-2b, spec]
+tags: [module, icd10, embeddings, pgvector, semantic-search, rag, phase-2b, phase-2c, spec]
 related:
   - brainstorm
   - tasks
@@ -20,7 +20,7 @@ related:
 
 # ICD-10 — Spec (Phase 2b: embeddings + semantic search)
 
-Tracking issue: **#25**. Code: `src/app/ai/icd10/`. Provider seam: `src/lib/llm-client/embeddings.ts`.
+Tracking issues: **#25** (retrieval), **#26** (RAG). Code: `src/app/ai/icd10/`. Provider seam: `src/lib/llm-client/embeddings.ts`.
 
 ## 1. Overview
 
@@ -261,6 +261,78 @@ Key: `icd10:q:<model>:<dimensions>:<sha256(normalized query)>`, TTL 24h.
 CLAUDE.md §17's 400 ms budget this fits but is tight — the cache is load-bearing, not an
 optimization.
 
+## 5b. The RAG layer — `POST /ai/icd10/ask` (Phase 2c)
+
+### 5b.1 Why it exists
+
+Retrieval alone measured **recall@1 = 4/15**: the right code is usually *in* the shortlist but
+rarely first, because cosine distance cannot tell "unspecified site" from "STEMI of unspecified
+site". The LLM reads all ten candidates and reranks on meaning.
+
+Measured live — retrieval put `I21.3` (STEMI, unspecified site) first; the model chose **`I21.9`**
+and explained: *"the note says acute MI and explicitly states the site is not determined"*.
+
+### 5b.2 Flow
+
+```
+retrieve (via the search service) → candidates
+  ├─ 0 candidates ⇒ answer noneFit WITHOUT calling the model
+  └─ else: breaker → reserve(ask) → LLM → GROUND → reconcile
+```
+
+Retrieval is delegated to `Icd10SearchService`, so the kill switch, catalog check, query cache,
+breaker and embedding budget all apply unchanged. **Nothing retrieved means no LLM call**: there is
+nothing to ground an answer in, so generating one could only invent it — and it would cost money.
+
+### 5b.3 Grounding (the whole point)
+
+The prompt tells the model to choose only from the candidates. `groundOutput` **checks it**:
+
+| Check | On failure |
+|---|---|
+| `recommendedCode` ∈ candidates, or null | **502 `Icd10AskUngrounded`** |
+| every `citedCodes` entry ∈ candidates | silently dropped — a stray citation is a presentation flaw, not a safety one |
+| `noneFit` and a recommendation are mutually exclusive | recommendation wins; `noneFit` cleared |
+| `confidence` when `noneFit` or `clarifyingQuestion` | forced **down** to `low`, never up |
+
+A prompt rule is a request; the check is the guarantee. A plausible, well-formatted code we never
+retrieved is exactly the failure this feature exists to prevent.
+
+### 5b.4 What the model may do besides answer
+
+- **Rerank** — pick a lower-scored candidate and say why (`reasoning`).
+- **Ask** — `clarifyingQuestion` when the note omits a detail the candidates disagree on (laterality,
+  encounter type, acute vs chronic). Measured: for "distal radius fracture" it asked
+  *"Is this a right distal radius fracture sequela or an initial encounter?"*.
+- **Decline** — `noneFit: true` rather than force a poor match.
+- **Cite** — `citedCodes`, each verified.
+
+### 5b.5 Guards
+
+Its **own** kill switch (`ICD10_ASK_ENABLED`), its **own** token budget family (`icd10:asktok:`) and
+a tighter RPM (10/min vs search's 30). A RAG call costs ~1,000 chat tokens against a search's ~20
+embedding tokens — sharing one counter would let a few ask calls exhaust a doctor's search quota,
+taking down the cheap feature to pay for the expensive one.
+
+It also carries a **longer timeout** (`ICD10_ASK_TIMEOUT_MS`, 30s vs the chat default 10s): measured,
+a real call timed out at 10s and then succeeded in ~18s. `LlmJsonRequest.timeoutMs` was added so one
+global timeout does not have to serve both callers.
+
+The question is **never persisted** — no table, no log line, no cache key (ADR 0011). The ask path
+also opts **out** of the query-embedding cache: a 1,000-char clinical note will never repeat, so
+caching it buys nothing and would leave a vector derived from clinical text in Redis for 24h.
+
+**Its retrieval leg still spends the SEARCH embedding budget** (`icd10:tok:`), because it retrieves
+through the search service. Exhausting `EMBEDDINGS_USER_DAILY_TOKEN_BUDGET` therefore returns
+`Icd10DailyTokenBudgetExceeded` from `/ask` — the generation half has its own budget, the retrieval
+half does not. The reservation is sized from the actual query length rather than a flat constant, so
+a 1,000-char note cannot under-reserve.
+
+**Residual grounding gap, stated rather than hidden:** the prose scanner requires a dotted code or
+>=4 characters, so a hallucinated **bare three-character** code in prose (`I10` when it was not
+retrieved) is not caught. Catching it would mean rejecting ordinary text like "vitamin B12", trading
+a rare safety gap for a frequent availability one.
+
 ## 5. API contract
 
 `GET /api/ai/icd10/search?q=<text>&limit=<1..100>&includeHeaders=<bool>`
@@ -305,6 +377,24 @@ A UI that cannot tell them apart cannot present them honestly.
 14. Vectors are re-sorted by the provider's `index` — a permuted batch would attach every vector to
     the wrong code.
 
+**RAG layer (Phase 2c):**
+
+15. `recommendedCode` must be one of the retrieved candidates, or null — anything else is a 502.
+16. **The prose is checked too**: any code-shaped token in `answer` or `reasoning` that was not
+    retrieved is a 502. The doctor reads the prose and may copy from it.
+17. A non-billable category header is never returned as `recommendedCode`.
+18. Citations outside the retrieved set are dropped, not fatal — a stray citation is a presentation
+    flaw, and losing a good recommendation over it is the worse trade.
+19. Code matching is normalization-insensitive (`i21.9`, `I219`, `I21.9` all resolve), returning the
+    canonical published form.
+20. `noneFit` and a recommendation are mutually exclusive; the recommendation wins.
+21. Confidence is forced **down** (to `low`) when `noneFit` or `clarifyingQuestion` — never up.
+22. Zero retrieved candidates ⇒ answer `noneFit` with **no provider call**.
+23. Over-length `answer`/`reasoning` is rejected, never truncated — a cut can land mid-code.
+24. The ask path opts **out** of the query-embedding cache: a clinical note is not a search term.
+25. Ask spend uses its own counters (`icd10:asktok:`) and its own rate-limit keys
+    (`icd10:ask:rpm:`), so neither surface can exhaust the other.
+
 ## 7. Spend guard
 
 Reserve-worst-case (120 tokens) → embed → reconcile-actual, **fail closed** on Redis error. Separate
@@ -325,7 +415,15 @@ costs an over-conservative day that the TTL clears; a lost reserve costs unmeter
 | `Icd10GlobalTokenBudgetExceeded` | 503 | platform daily cap |
 | `Icd10DailyTokenBudgetExceeded` | 429 | caller's daily cap (+ `Retry-After` to UTC midnight) |
 | `Icd10EmbeddingInvalid` | 502 | provider returned an unusable vector |
-| `ValidationError` | 400 | `q` missing / outside 2–200 chars |
+| `ValidationError` | 400 | `q` missing / outside 2–200 chars; or `question` outside 10–1000 |
+| **RAG layer** | | |
+| `Icd10AskDisabled` | 503 | `ICD10_ASK_ENABLED=false` |
+| `Icd10AskUnavailable` | 503 | chat provider down / breaker open — distinct from the search code so a client knows `/search` still works |
+| `Icd10AskDailyTokenBudgetExceeded` | 429 | the caller's daily **assistant** quota (separate counter from search) |
+| `Icd10AskUngrounded` | 502 | the model named a code outside the retrieved set — in `recommendedCode` **or in its prose** — or returned unusable output |
+| `Icd10AskOutputInvalid` | 502 | healthy provider, unusable payload |
+| `Icd10AskRefused` | 422 | the model declined, or the provider content-filtered |
+| `Icd10SearchDisabled` | 503 | reachable from `/ask` only if search is disabled — which boot validation now prevents |
 
 ## 9. Security
 
@@ -350,6 +448,10 @@ costs an over-conservative day that the TTL clears; a lost reserve costs unmeter
 | Redis down | reserve fails closed → 503; cache degrades to a miss |
 | Catalog not ingested | 503 `Icd10CatalogEmpty`; exact-code still works |
 | Provider returns a bad vector | 502; nothing written |
+| `ICD10_ASK_ENABLED=false` | 503 `Icd10AskDisabled`; `/search` unaffected |
+| Chat provider down / breaker open | 503 `Icd10AskUnavailable`; `/search` still works (separate breaker) |
+| Model names an unretrieved code | 502 `Icd10AskUngrounded`; nothing shown to the doctor |
+| Ask budget exhausted | 429 `Icd10AskDailyTokenBudgetExceeded`; `/search` still works |
 
 **No Care core path depends on this module**, so every row above is contained to `/ai/icd10/*`.
 `/api/health` never probes the provider.
@@ -368,8 +470,17 @@ costs an over-conservative day that the TTL clears; a lost reserve costs unmeter
 | `ICD10_SEARCH_USER_RPM` / `ICD10_SEARCH_IP_RPM` | `30` / `120` |
 | `ICD10_MIN_SCORE` / `ICD10_MAX_LIMIT` | `0.3` / `25` |
 | `ICD10_HNSW_EF_SEARCH` | `200` (pgvector default 40 loses correct answers — §4.3) |
+| `ICD10_ASK_ENABLED` | `false` — **requires `ICD10_SEARCH_ENABLED=true`, enforced at boot** |
+| `ICD10_ASK_CANDIDATES` | `10` (retrieval recall@10 is 13/15, so 10 is the honest floor) |
+| `ICD10_ASK_MAX_OUTPUT_TOKENS` | `700` |
+| `ICD10_ASK_TIMEOUT_MS` | `30000` (chat default 10s measurably times out on this call) |
+| `ICD10_ASK_USER_RPM` | `10` |
+| `ICD10_ASK_USER_DAILY_TOKEN_BUDGET` | `30000` |
+| `ICD10_ASK_GLOBAL_DAILY_TOKEN_BUDGET` | `500000` |
 
-`OPENAI_KEY` is required when **either** `AI_ENABLED` or `ICD10_SEARCH_ENABLED` is true.
+`OPENAI_KEY` is required when **any** of `AI_ENABLED`, `ICD10_SEARCH_ENABLED` or `ICD10_ASK_ENABLED`
+is true. `ICD10_ASK_ENABLED=true` additionally requires `ICD10_SEARCH_ENABLED=true` — the ask path
+retrieves through search, so enabling it alone would boot cleanly and fail every request.
 
 ## 12. The ingest script
 

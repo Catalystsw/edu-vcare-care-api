@@ -124,15 +124,56 @@ const schema = z.object({
   // Higher values cost latency roughly linearly while recall saturates. Applied per query with
   // `SET LOCAL`, so it never leaks across pooled connections.
   ICD10_HNSW_EF_SEARCH: z.coerce.number().int().min(1).max(1000).default(200),
+
+  // ── ICD-10 RAG layer (Phase-2c; POST /ai/icd10/ask) ────────────────────────
+  // A THIRD kill switch. It is the only ICD-10 surface that spends CHAT tokens — roughly 100x an
+  // embedding per call — so it must be switchable without touching search.
+  ICD10_ASK_ENABLED: z
+    .enum(['true', 'false'])
+    .default('false')
+    .transform((v) => v === 'true'),
+  // How many retrieved codes the model gets to choose from. Too few and the right code is never in
+  // the shortlist (retrieval recall@10 is 13/15, so 10 is the honest floor); too many and the
+  // prompt grows without helping.
+  ICD10_ASK_CANDIDATES: z.coerce.number().int().min(3).max(25).default(10),
+  ICD10_ASK_MAX_OUTPUT_TOKENS: z.coerce.number().int().positive().max(2000).default(700),
+  // Longer than OPENAI_TIMEOUT_MS (10s): this call ships ten candidates and reasons over them.
+  // Measured — a real request timed out at 10s and then succeeded in ~18s.
+  ICD10_ASK_TIMEOUT_MS: z.coerce.number().int().positive().default(30_000),
+  // Lower than search's 30/min: every call reaches the provider (there is no answer cache), so this
+  // is the real spend valve.
+  ICD10_ASK_USER_RPM: z.coerce.number().int().positive().default(10),
+  ICD10_ASK_USER_DAILY_TOKEN_BUDGET: z.coerce.number().int().positive().default(30_000),
+  ICD10_ASK_GLOBAL_DAILY_TOKEN_BUDGET: z.coerce.number().int().positive().default(500_000),
 }).superRefine((v, ctx) => {
+  // The ask surface DELEGATES retrieval to the search service, so enabling it alone produces a
+  // clean boot and a 100% failure rate (every request 503s on the search kill switch). Fail at
+  // boot instead — a misconfiguration that only shows up per-request is the worst kind.
+  // The ask path retrieves through search, which clamps its limit to ICD10_MAX_LIMIT. A smaller
+  // ceiling would silently shrink the shortlist the model reasons over while the spend guard still
+  // charged for the full count.
+  if (v.ICD10_ASK_CANDIDATES > v.ICD10_MAX_LIMIT) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['ICD10_ASK_CANDIDATES'],
+      message: 'must be <= ICD10_MAX_LIMIT (ask retrieval is clamped by it)',
+    });
+  }
+  if (v.ICD10_ASK_ENABLED === true && v.ICD10_SEARCH_ENABLED !== true) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['ICD10_SEARCH_ENABLED'],
+      message: 'must be true when ICD10_ASK_ENABLED=true (ask retrieves through search)',
+    });
+  }
   // Required-when-enabled: only the SECRET is conditional (both models have pinned defaults).
   // EITHER AI surface being on requires the key — they share one credential, so a deployment that
   // enables only ICD-10 search must still fail loudly at boot without it.
-  if ((v.AI_ENABLED === true || v.ICD10_SEARCH_ENABLED === true) && !v.OPENAI_KEY) {
+  if ((v.AI_ENABLED === true || v.ICD10_SEARCH_ENABLED === true || v.ICD10_ASK_ENABLED === true) && !v.OPENAI_KEY) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
       path: ['OPENAI_KEY'],
-      message: 'required when AI_ENABLED=true or ICD10_SEARCH_ENABLED=true',
+      message: 'required when AI_ENABLED, ICD10_SEARCH_ENABLED or ICD10_ASK_ENABLED is true',
     });
   }
 });
@@ -218,5 +259,12 @@ export const env = {
     minScore: parsed.ICD10_MIN_SCORE,
     maxLimit: parsed.ICD10_MAX_LIMIT,
     hnswEfSearch: parsed.ICD10_HNSW_EF_SEARCH,
+    askEnabled: parsed.ICD10_ASK_ENABLED,
+    askCandidates: parsed.ICD10_ASK_CANDIDATES,
+    askMaxOutputTokens: parsed.ICD10_ASK_MAX_OUTPUT_TOKENS,
+    askTimeoutMs: parsed.ICD10_ASK_TIMEOUT_MS,
+    askUserRpm: parsed.ICD10_ASK_USER_RPM,
+    askUserDailyTokenBudget: parsed.ICD10_ASK_USER_DAILY_TOKEN_BUDGET,
+    askGlobalDailyTokenBudget: parsed.ICD10_ASK_GLOBAL_DAILY_TOKEN_BUDGET,
   },
 } as const;

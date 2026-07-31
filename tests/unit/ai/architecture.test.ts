@@ -21,11 +21,15 @@ const ALLOWED_AI_IMPORTERS = new Set([
 const ALLOWED_LLM_IMPORTERS = new Set([
   path.join(SRC, 'lib/di/container.ts'),
   path.join(SRC, 'app/ai/service/ai.service.ts'),
-  // Phase 2b (ADR 0013): the icd10 sub-module's search service is the second — and, by this
-  // assertion, the LAST — legitimate consumer of the provider seam. It is inside `app/ai`, so it
-  // adds no new dependency edge into Care core; the point of listing it explicitly is that a THIRD
-  // consumer appearing anywhere still fails this test.
+  // The seam's legitimate consumers, all inside `app/ai` so none adds a dependency edge into Care
+  // core. The list is explicit — not a wildcard — so a consumer appearing anywhere ELSE fails.
+  //
+  // Phase 2b (ADR 0013): the search service, for embeddings.
   path.join(SRC, 'app/ai/icd10/service/icd10-search.service.ts'),
+  // Phase 2c: the RAG layer, for the chat model. (An earlier revision of this comment asserted the
+  // search service would be the last consumer — it was wrong within the day. The invariant that
+  // actually matters is not "how many" but "all inside app/ai", which the check below enforces.)
+  path.join(SRC, 'app/ai/icd10/service/icd10-ask.service.ts'),
 ]);
 
 function tsFilesUnder(dir: string): string[] {
@@ -80,7 +84,7 @@ describe('architecture — nothing in Care core depends on the ai module (case 3
     expect(offenders).toEqual([]);
   });
 
-  it('should find no importer of src/lib/llm-client/** except AiService and the DI container', () => {
+  it('should find no importer of src/lib/llm-client/** outside the named consumers', () => {
     const offenders = APP_AND_LIB.filter(
       (file) =>
         !file.startsWith(path.join(SRC, 'lib', 'llm-client')) &&
@@ -89,6 +93,22 @@ describe('architecture — nothing in Care core depends on the ai module (case 3
     ).map((file) => path.relative(SRC, file));
 
     expect(offenders).toEqual([]);
+  });
+
+  // The structural rule behind the allow-list: however many consumers there are, every one of them
+  // must live inside `app/ai`. This is what actually keeps a provider outage away from Care core.
+  it('should keep every provider-seam consumer inside app/ai', () => {
+    const consumers = APP_AND_LIB.filter(
+      (file) =>
+        !file.startsWith(path.join(SRC, 'lib', 'llm-client')) &&
+        file !== path.join(SRC, 'lib/di/container.ts') &&
+        importsFrom(file, 'llm-client'),
+    ).map((file) => path.relative(SRC, file));
+
+    expect(consumers.length).toBeGreaterThan(0);
+    for (const consumer of consumers) {
+      expect(consumer.startsWith('app/ai/')).toBe(true);
+    }
   });
 
   // ADR 0010's binding constraint is that ONE FOLDER imports the SDK — `src/lib/llm-client/`.

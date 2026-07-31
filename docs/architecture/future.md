@@ -102,8 +102,8 @@ symptoms escalate to a human.
 |---|---|---|---|
 | Complaint parsing | structure a patient's free-text complaint | **shipped in Care (Phase 2a)** — advisory routing hint only, never a clinical artifact | server-authored advisory; escalate-only red-flag backstop (English-only, unvalidated); no booking coupling |
 | Pre-consult summary | summarize history for the doctor before the session | deferred — a second surface | draft; never overwrites the record |
-| ICD-10 suggestion | embeddings-based diagnosis-code suggestions | **shipped in Care (Phase 2b)** — advisory search only, no LLM/RAG/tool calling | suggestion only; the assigned doctor sets `diagnosis_code`; no FK, no `records → ai` edge |
-| Help RAG | retrieval-augmented answers over `help_articles` | deferred — needs a retrieval layer | non-clinical; cites source articles |
+| ICD-10 suggestion | embeddings retrieval **+ a RAG layer** over it | **shipped in Care (Phase 2b + 2c)** — `GET /ai/icd10/search` and `POST /ai/icd10/ask` | advisory only; grounded in the retrieved shortlist (an invented code is a 502); the assigned doctor sets `diagnosis_code`; no FK, no `records → ai` edge |
+| Help RAG | retrieval-augmented answers over `help_articles` | **not built — reserved as a student exercise.** The retrieval + grounded-generation pattern is fully demonstrated by ICD-10 (Phase 2c); this adds a different corpus, not a different technique — and being Care's OWN data, it is the capability that would trigger extraction | non-clinical; cites source articles |
 | Booking agent | conversational discovery→booking | deferred — needs tool definitions + a guard review | uses the same public API + guards; no privileged path |
 
 No AI output is ever written to a `medical_records` clinical field without the assigned doctor's

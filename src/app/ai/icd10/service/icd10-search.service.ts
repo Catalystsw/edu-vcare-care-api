@@ -55,14 +55,14 @@ export class Icd10SearchService {
     if (!(await repo.hasEmbeddedCodes())) throw Icd10CatalogEmptyError;
 
     const cacheKey = this.guard.cacheKey(query);
-    const cached = await this.guard.getCachedEmbedding(cacheKey);
+    const cached = params.noCache ? null : await this.guard.getCachedEmbedding(cacheKey);
     if (cached) {
       return {query, mode: 'semantic', results: await this.knn(cached, limit, params.includeHeaders), cached: true, tokensSpent: 0};
     }
 
     if (await this.embeddings.isBreakerOpen()) throw Icd10SearchUnavailableError;
 
-    const reservation = await this.guard.reserve(params.userId);
+    const reservation = await this.guard.reserve(params.userId, 'search', query.length);
     let tokensSpent = 0;
     let vector: number[];
     try {
@@ -78,7 +78,7 @@ export class Icd10SearchService {
       await this.guard.reconcile(reservation, tokensSpent);
     }
 
-    await this.guard.setCachedEmbedding(cacheKey, vector);
+    if (!params.noCache) await this.guard.setCachedEmbedding(cacheKey, vector);
     const results = await this.knn(vector, limit, params.includeHeaders);
     this.logger.info('ICD-10 semantic search completed', {
       userId: params.userId,
