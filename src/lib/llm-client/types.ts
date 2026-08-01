@@ -14,6 +14,11 @@ export interface LlmJsonRequest {
   // sha256(String(userId)) — an abuse signal for the provider, never an identifier (ai spec §4.2).
   userHash: string;
   correlationId?: string;
+  // Per-call override of OPENAI_TIMEOUT_MS. Complaint parsing sends a short complaint and answers in
+  // ~3s; the ICD-10 RAG call sends ten candidates and regularly needs longer (measured: a real call
+  // timed out at the 10s default, then succeeded in ~18s). One global timeout cannot serve both, and
+  // tuning it for the slow caller would make the fast one wait far too long to fail.
+  timeoutMs?: number;
 }
 
 // Provider-reported token spend. `totalTokens` is the figure the spend guard reconciles on: with

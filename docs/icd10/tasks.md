@@ -1,12 +1,12 @@
 ---
-title: "ICD-10 module — Tasks (Phase 2b)"
+title: "ICD-10 module — Tasks (Phase 2b + 2c)"
 owner: care-team
 service: care-service
 module: icd10
 status: in-progress
 diataxis: reference
 last_verified: 2026-07-31
-tags: [module, icd10, tasks, phase-2b]
+tags: [module, icd10, tasks, phase-2b, phase-2c]
 related: [spec, brainstorm]
 ---
 
@@ -59,6 +59,23 @@ Tracking issue **#25**. Build order per CLAUDE.md §18. `[ ]` → `[~]` → `[x]
 - [x] `docs/INDEX.md`, `architecture/future.md`, `service-card.md`, `runbook.md`
 - [x] `contracts/openapi.yaml`
 - [x] Hub amendments (authorized by the owner, edited directly in `../vcare-hub`): PRD §12 second amendment, hub ADR 0008, `INDEX.md`, `architecture/landscape.md`, `architecture/data-ownership.md` (which was also missing `ai_inferences` from Phase 2a)
+
+## Phase 2c — the RAG layer (issue #26)
+
+- [x] `prompt/icd10-ask.prompt.ts` + `prompt/icd10-ask.schema.ts` — instructions, sentinels, strict schema
+- [x] `service/icd10-ask.service.ts` — retrieve → ground → answer; composes the search service
+- [x] Server-side **grounding check**: recommended code and citations verified against the retrieved set
+- [x] Coherence fixes: `noneFit` cleared when a code is recommended; confidence forced **down** only
+- [x] `dto/icd10-ask-request.dto.ts`, `dto/icd10-ask-response.dto.ts` (candidates always returned)
+- [x] `POST /ai/icd10/ask` — doctor+admin, tighter RPM, no idempotency (writes nothing)
+- [x] Own kill switch `ICD10_ASK_ENABLED`, own budget family `icd10:asktok:`, own timeout
+- [x] `LlmJsonRequest.timeoutMs` — per-call override (measured: 10s default timed out, 18s succeeded)
+- [x] Spend guard parameterised per surface (`search` | `ask`)
+- [x] Architecture test: third seam consumer + a new structural check that ALL consumers live in `app/ai`
+- [x] Unit tests — 25, centred on grounding
+- [x] Live demo verified against the real model (see manual-qa.md)
+- [x] Contract, spec §5b, PRD amendments (hub + care), service card
+- [ ] Jest integration suite — still owed (same gap as Phase 2b)
 
 ## As-built deviations from the brief
 

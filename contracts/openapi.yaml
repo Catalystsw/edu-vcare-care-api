@@ -1345,6 +1345,98 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
 
+  /ai/icd10/ask:
+    post:
+      tags: [icd10]
+      summary: Ask the ICD-10 assistant in natural language (doctor/admin)
+      description: >
+        The RAG layer over ICD-10 search. Retrieves candidate codes by semantic search, then has the
+        LLM read the whole shortlist and choose — so it can pick a lower-ranked candidate that
+        actually matches and say why. Retrieval alone measured recall@1 of 4/15; the right code is
+        usually in the list but rarely first.
+
+
+        ADVISORY ONLY. Nothing is written to a medical record and there is no foreign key to the
+        catalog — the assigned doctor still sets `diagnosis_code`.
+
+
+        GROUNDED: `recommendedCode` and every entry in `citedCodes` are verified server-side against
+        the retrieved `candidates`. A code the model invented is rejected as `502`, never returned.
+        The full candidate shortlist is always included so the answer can be audited.
+
+
+        The model may also decline: `noneFit` when nothing retrieved is right, and
+        `clarifyingQuestion` when a detail is missing that the candidates disagree on (laterality,
+        encounter type). Both force `confidence` to `low`.
+
+
+        The question is never logged or persisted.
+      operationId: askIcd10
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [question]
+              properties:
+                question:
+                  type: string
+                  minLength: 10
+                  maxLength: 1000
+                  example: 65-year-old with crushing chest pain radiating to the jaw, troponin elevated. Acute MI, site not determined.
+                includeHeaders:
+                  type: boolean
+                  default: false
+      responses:
+        '200':
+          description: A grounded, advisory answer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Icd10AskResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422':
+          description: '`Icd10AskRefused` — the model declined or the provider content-filtered.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '429':
+          description: >
+            `TooManyRequests` (admission RPM, its own key namespace) ·
+            `Icd10AskDailyTokenBudgetExceeded` (the caller's daily ASSISTANT quota) ·
+            `Icd10DailyTokenBudgetExceeded` (reachable from the retrieval leg, which spends the
+            SEARCH embedding budget). All carry `Retry-After`.
+          headers:
+            Retry-After:
+              schema: { type: integer }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '502':
+          description: >
+            `Icd10AskUngrounded` — the model named a code outside the retrieved set, either in
+            `recommendedCode` or anywhere in its prose (`answer`, `reasoning` or
+            `clarifyingQuestion`) · `Icd10AskOutputInvalid` — healthy provider, unusable payload ·
+            `Icd10EmbeddingInvalid` — from the retrieval leg.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '503':
+          description: >
+            `Icd10AskDisabled` (kill switch) · `Icd10AskUnavailable` (chat provider down or breaker
+            open — distinct from the search code, so a client knows `/search` still works) ·
+            `Icd10CatalogEmpty` · `Icd10SpendGuardUnavailable` ·
+            `Icd10GlobalTokenBudgetExceeded` · `Icd10SearchUnavailable` (the retrieval leg's
+            embedding provider) · `Icd10SearchDisabled` (only reachable if search is disabled, which
+            boot validation now prevents).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
   # ─────────────────────────────── internal ──────────────────────────────────
   /internal/doctors/{userId}/summary:
     get:
@@ -2286,6 +2378,50 @@ components:
               type: array
               items: { $ref: '#/components/schemas/Icd10Code' }
           required: [query, mode, count, results]
+
+    Icd10AskResponse:
+      type: object
+      properties:
+        success: { type: boolean, enum: [true] }
+        data:
+          type: object
+          required: [question, answer, recommendedCode, confidence, reasoning, clarifyingQuestion, noneFit, citedCodes, candidates]
+          properties:
+            question: { type: string, description: The normalized question, echoed back. }
+            answer:
+              type: string
+              maxLength: 400
+              description: Plain-language reply naming the recommended code.
+            recommendedCode:
+              type: string
+              nullable: true
+              description: >
+                The chosen code. GUARANTEED to be one of `candidates`, or null. Null is a legitimate
+                answer when nothing fits or a detail is missing.
+              example: I21.9
+            confidence:
+              type: string
+              enum: [high, medium, low]
+              description: Forced to `low` whenever `noneFit` is true or `clarifyingQuestion` is set.
+            reasoning:
+              type: string
+              maxLength: 200
+              description: Why this candidate beat the runners-up.
+            clarifyingQuestion:
+              type: string
+              nullable: true
+              description: Asked when the note omits a detail the candidates disagree on.
+            noneFit:
+              type: boolean
+              description: True when no retrieved candidate is right — retrieval's limit, stated rather than hidden.
+            citedCodes:
+              type: array
+              items: { type: string }
+              description: Codes referenced in the answer; each verified against `candidates`.
+            candidates:
+              type: array
+              description: The shortlist the model was given, in retrieval order with cosine scores. Always returned, so the answer is auditable.
+              items: { $ref: '#/components/schemas/Icd10Code' }
 
     # ── internal ──
     InternalDoctorSummary:

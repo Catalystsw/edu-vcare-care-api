@@ -74,7 +74,7 @@ Full contract in [`contracts/openapi.yaml`](../contracts/openapi.yaml) (the sour
 | **Help** | `GET /help-articles` · `GET /help-articles/{id}` (public) · `POST /help-articles` · `PATCH /help-articles/{id}` · `DELETE /help-articles/{id}` (admin) |
 | **Audit** | `GET /audit-logs` (admin) |
 | **AI (Phase-2a)** | `POST /ai/complaint-parses` · `GET /ai/inferences` (patient-only; advisory, never clinical) |
-| **ICD-10 (Phase-2b)** | `GET /ai/icd10/search` (doctor/admin; advisory coding suggestions, never clinical) |
+| **ICD-10 (Phase-2b/2c)** | `GET /ai/icd10/search` (retrieval, no LLM) · `POST /ai/icd10/ask` (RAG — grounded LLM answer over the retrieved shortlist). Doctor/admin; advisory, never clinical |
 | **Internal (S2S)** | `GET /internal/doctors/{userId}/summary` (service-token only) |
 | **Health** | `GET /api/health` (DB + Redis) |
 

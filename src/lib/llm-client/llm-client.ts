@@ -73,7 +73,8 @@ export class LlmClient {
     // the amount waited: that pause is provider-instructed backpressure, not our own latency, and
     // charging it against our slack would make the spec's "honor retry-after once" rule
     // unreachable. Our own backoff is never granted such an extension.
-    let deadline = Date.now() + env.openai.timeoutMs + RETRY_BUDGET_MS;
+    const callTimeoutMs = req.timeoutMs ?? env.openai.timeoutMs;
+    let deadline = Date.now() + callTimeoutMs + RETRY_BUDGET_MS;
     let attempt = 0;
     // Provider spend ACCUMULATED ACROSS ATTEMPTS. A retried attempt is not a free attempt: a
     // `status:'failed'` response can report hundreds of tokens and the provider bills them, so
@@ -86,7 +87,7 @@ export class LlmClient {
       const startedAt = Date.now();
       const attemptTimeoutMs = Math.max(
         MIN_ATTEMPT_BUDGET_MS,
-        Math.min(env.openai.timeoutMs, deadline - startedAt),
+        Math.min(callTimeoutMs, deadline - startedAt),
       );
 
       let response: OpenAiResponse;
