@@ -4,42 +4,44 @@ import {redis} from '../../../../lib/redis/redis';
 import {withTimeout} from '../../../../pkg/utils/promise';
 import {toMs, toSeconds} from '../../../../pkg/utils/time';
 import {AgentSessionNotFoundError} from '../errors';
+import type {LlmConversationItem} from '../../../../lib/llm-client/types';
 import type {AgentProposal, AgentSession} from '../types';
 
-// The booking agent's ONLY Redis seam (docs/booking-agent/spec.md §6). Two key families:
+// The booking agent's ONLY Redis seam (spec §6). Two key families:
 //
-//   agent:sess:<sessionId>      the whole conversation (history + grounding set + live proposal)
-//   agent:prop:<proposalId>     the live proposal alone, so the CONFIRM endpoint can find it
-//                               without loading — or being able to mutate — the conversation
+//   agent:sess:<sessionId>   the conversation — history + grounding set + live proposal
+//   agent:prop:<proposalId>  the proposal alone, so the CONFIRM path never deserializes
+//                            model-influenced history: it reads a server-authored record and books
 //
-// The proposal is stored TWICE on purpose. The confirm path is the security-critical one, and
-// giving it its own narrow key means it never deserializes model-influenced conversation history at
-// all: it reads a small, fully server-authored record, checks the owner, and books.
-//
-// FAIL CLOSED on every read and write. A session that cannot be loaded is a session whose grounding
-// set cannot be trusted, and an agent running without a grounding set is exactly the thing this
-// module exists to prevent — so a Redis outage is a 503, never a fresh ungrounded conversation.
+// FAIL CLOSED on every read and write: a session that cannot be loaded is one whose grounding set
+// cannot be trusted, so a Redis outage is a 503, never a fresh ungrounded conversation.
 const SESSION_PREFIX = 'agent:sess:';
 const PROPOSAL_PREFIX = 'agent:prop:';
 
-// Same ceiling and same reasoning as the AI spend guard: `ioredis` queues commands and retries the
-// CONNECTION when Redis is unreachable, so an unbounded await would hang the request for tens of
-// seconds instead of failing. A healthy Redis answers in ~1ms.
+// `ioredis` queues commands and retries the CONNECTION when Redis is down, so an unbounded await
+// would hang for tens of seconds rather than fail. Same ceiling as the AI spend guard.
 const REDIS_OP_TIMEOUT_MS = toMs(1, 's');
 
-// How many conversation items survive into the next turn. A booking chat needs the last few
-// exchanges, not all of them: an unbounded history would grow the prompt (and the per-turn cost)
-// without bound, and the grounding set — not the transcript — is what carries the ids forward.
+// How many conversation items survive into the next turn. The grounding set — not the transcript —
+// is what carries ids forward, so a booking chat only needs the last few exchanges.
 const MAX_HISTORY_ITEMS = 24;
 
-// Two TTLs, as plain CONSTANTS rather than env vars: neither is an operational dial. A booking chat
-// is dead long before 30 minutes, and an offer that has been sitting for 10 is more likely stale
-// than useful — the confirm path re-validates it either way.
+// Trim to a whole-turn boundary: drop from the front until the first item is a `user` message.
+// A blind `slice(-N)` can cut between a `tool_call` and its `tool_result`, and the provider rejects
+// a history with an orphan of either — which would 400 every remaining turn in the conversation
+// and surface as a false "misconfiguration" alarm.
+function trimToTurns(items: LlmConversationItem[]): LlmConversationItem[] {
+  const tail = items.slice(-MAX_HISTORY_ITEMS);
+  const firstUser = tail.findIndex((item) => item.kind === 'user');
+  return firstUser <= 0 ? tail : tail.slice(firstUser);
+}
+
+// Constants, not env vars: a booking chat is dead long before 30 minutes, and a 10-minute-old offer
+// is more likely stale than useful. The confirm path re-validates either way.
 const SESSION_TTL_SEC = toSeconds(30, 'm');
 const PROPOSAL_TTL_SEC = toSeconds(10, 'm');
 
-// Plain collaborator, not a DI singleton: it holds no state of its own and is used by exactly one
-// service, so a token and a container binding would be pure ceremony.
+// Plain collaborator, not a DI singleton: no state, one consumer.
 export class AgentSessions {
   constructor(private readonly logger: Logger) {}
 
@@ -60,9 +62,8 @@ export class AgentSessions {
     return randomUUID();
   }
 
-  // Load a session and PROVE it belongs to the caller. An unknown id, an expired id and someone
-  // else's id all raise the SAME 404 — a distinct 403 for "exists but not yours" would confirm to
-  // an attacker that a guessed session id is live (CLAUDE.md §15).
+  // Load a session and PROVE it belongs to the caller. Unknown, expired and foreign all raise the
+  // SAME 404 — a 403 for "exists but not yours" would confirm a guessed id is live (CLAUDE.md §15).
   async load(sessionId: string, userId: number): Promise<AgentSession> {
     let raw: string | null;
     try {
@@ -81,13 +82,9 @@ export class AgentSessions {
     return session;
   }
 
-  // Persist the session, trimming history to the tail. The TTL is REFRESHED on every save, so an
-  // active conversation stays alive and an abandoned one expires on its own.
+  // Persist the session, trimming history to whole turns. The TTL is refreshed on every save.
   async save(sessionId: string, session: AgentSession): Promise<void> {
-    const trimmed: AgentSession = {
-      ...session,
-      items: session.items.slice(-MAX_HISTORY_ITEMS),
-    };
+    const trimmed: AgentSession = {...session, items: trimToTurns(session.items)};
     try {
       await withTimeout(
         redis.set(
@@ -109,9 +106,8 @@ export class AgentSessions {
     }
   }
 
-  // Store a proposal under its own key, owner-bound, with the SHORT proposal TTL — deliberately
-  // independent of the session TTL, because "the chat is still open" and "this offer is still
-  // good" are different questions with different answers.
+  // Owner-bound, under the SHORT proposal TTL — "the chat is open" and "the offer is good" are
+  // different questions.
   async saveProposal(userId: number, proposal: AgentProposal): Promise<void> {
     try {
       await withTimeout(
@@ -154,8 +150,7 @@ export class AgentSessions {
     }
   }
 
-  // Consume a proposal so one offer can be confirmed exactly once. Best-effort: the real
-  // double-book defence is booking's own exclusion constraint plus strict idempotency on the route,
+  // Best-effort: the real double-book defence is the exclusion constraint plus strict idempotency,
   // so a failed delete costs a redundant 409, never a duplicate consultation.
   async consumeProposal(proposalId: string): Promise<void> {
     try {
@@ -167,9 +162,8 @@ export class AgentSessions {
     }
   }
 
-  // Parse with a shape check rather than a bare cast: the value round-trips through Redis, so a
-  // truncated or hand-edited entry must degrade to "no session" instead of producing a session
-  // object with an undefined grounding set — which would silently disable every grounding check.
+  // Shape check, not a bare cast: a truncated entry must degrade to "no session" rather than yield
+  // a session with an undefined grounding set, which would silently disable every grounding check.
   private parseSession(raw: string): AgentSession | null {
     try {
       const value = JSON.parse(raw) as Partial<AgentSession>;

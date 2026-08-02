@@ -420,10 +420,13 @@ describe('propose_booking — the terminal tool WRITES NOTHING and grounds every
       doctorTimezone: 'Europe/London',
     });
     expect(proposal.proposalId).toMatch(/^[0-9a-f-]{36}$/);
-    // The tool re-verified availability against a fresh computation for that single day.
+    // The tool re-verified availability against a fresh computation BRACKETING the instant by a
+    // day on each side. `getSlots` reads its bounds as calendar dates in the DOCTOR'S timezone
+    // while the slot is a UTC instant, so a single UTC day can exclude the very slot being checked
+    // (a 20:00 New York slot is 00:00Z the next day). Membership is still an exact-instant match.
     expect(discovery.getSlots).toHaveBeenCalledWith(DOCTOR_A, {
-      from: '2026-09-10',
-      to: '2026-09-11',
+      from: '2026-09-09',
+      to: '2026-09-12',
       typeId: TYPE_A,
     });
   });

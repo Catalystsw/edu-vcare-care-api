@@ -42,28 +42,22 @@ import type {AiSpendGuardService} from '../../service/ai-spend-guard.service';
 import type {AgentToolsService} from './agent-tools.service';
 import {AgentSessions} from './agent-sessions';
 
-// THE BOOKING AGENT (docs/booking-agent/spec.md §4, §5). Two responsibilities, deliberately in one
-// service because they are two halves of one guarantee:
+// THE BOOKING AGENT (docs/booking-agent/spec.md §4, §5). The model chooses, the human confirms,
+// the server executes:
 //
-//   turn()    — run the bounded tool-calling loop. Reads only. Ends in a reply and, at most, one
-//               server-validated OFFER.
-//   confirm() — take a human confirmation of that offer and book it through the EXISTING
-//               ConsultationsService.book(). NO LLM is involved. No model output reaches it.
+//   turn()    — the bounded tool-calling loop. Reads only; ends in a reply and at most one OFFER.
+//   confirm() — books that offer through the EXISTING ConsultationsService.book(). No LLM, and no
+//               model output, reaches this path.
 //
-// The module's one-sentence rule: the model chooses, the human confirms, the server executes.
-//
-// Because confirm() reuses booking verbatim, every Phase-1 rule — doctor eligibility, working
-// hours in the doctor's tz, the 60-day horizon, no past bookings, the duration/price snapshot and
-// the btree_gist non-overlap constraint — applies to an agent booking for free and can never drift
-// from the manual path.
+// Reusing booking verbatim means every Phase-1 rule (eligibility, working hours in the doctor's tz,
+// the horizon, the duration/price snapshot, the non-overlap constraint) applies for free and cannot
+// drift from the manual path.
 @injectable()
 export class BookingAgentService {
   constructor(
     @inject(TOOLS_TOKEN) private readonly tools: AgentToolsService,
-    // The EXISTING patient-facing AI spend guard, reused rather than cloned: its reserve() already
-    // takes a per-call worst case, which is the only thing that differs between an agent turn and a
-    // complaint parse. One AI budget is easier to reason about — and to raise mid-incident — than
-    // three, and a turn's spend belongs in the same daily pot as the other patient AI surfaces.
+    // The existing patient-facing AI spend guard, reused: its reserve() already takes a per-call
+    // worst case, which is the only thing that differs between a turn and a complaint parse.
     @inject(AI_SPEND_GUARD) private readonly guard: AiSpendGuardService,
     @inject(CONSULTATIONS_SERVICE) private readonly consultations: ConsultationsService,
     @inject(TOKENS.AuditService) private readonly audit: AuditService,
@@ -108,9 +102,8 @@ export class BookingAgentService {
       });
 
       session.turns += 1;
-      // A new offer REPLACES any earlier one, so a patient can never confirm an offer that has
-      // scrolled out of the conversation. A turn that produced none leaves the previous offer
-      // standing — the patient may still be deciding.
+      // A new offer REPLACES any earlier one, so a patient can never confirm one that scrolled out
+      // of the conversation. A turn with no offer leaves the previous one standing.
       if (result.proposal) session.proposal = result.proposal;
       await this.sessions.save(sessionId, session);
       if (result.proposal) {
@@ -154,9 +147,8 @@ export class BookingAgentService {
     }
   }
 
-  // THE LOOP. Bounded on BOTH axes (model calls and tool calls) because they fail differently: a
-  // model that keeps re-calling one tool is caught by the tool cap, and one that alternates
-  // narration with calls is caught by the model-call cap.
+  // THE LOOP. Bounded on BOTH axes: a model that keeps re-calling one tool is caught by the tool
+  // cap, one that alternates narration with calls by the model-call cap.
   private async runLoop(
     session: AgentSession,
     message: string,
@@ -211,10 +203,16 @@ export class BookingAgentService {
         const result = await this.executeTool(call.name, call.argumentsJson, session, params);
         if (result.proposal) proposal = result.proposal;
 
+        // BOUNDED, because the reserve above assumes it is. An oversize result is replaced rather
+        // than truncated: cutting JSON mid-object hands the model an unparseable fragment.
+        const outputJson = JSON.stringify(result.payload);
         session.items.push({
           kind: 'tool_result',
           callId: call.callId,
-          outputJson: JSON.stringify(result.payload),
+          outputJson:
+            outputJson.length <= MAX_TOOL_RESULT_CHARS
+              ? outputJson
+              : JSON.stringify({ok: false, error: 'That result was too large. Narrow the search.'}),
         });
       }
     }
@@ -224,9 +222,8 @@ export class BookingAgentService {
     throw AgentLoopExhaustedError;
   }
 
-  // Run one tool, converting EVERY failure into a result the model can read. A tool that threw
-  // would abort a turn the patient already paid tokens for; letting the model see "that date range
-  // is too wide" lets it recover inside the same turn.
+  // Run one tool, converting EVERY failure into a result the model can read — a throw would abort a
+  // turn the patient already paid for, where "that date range is too wide" lets it recover.
   private async executeTool(
     name: string,
     argumentsJson: string,
@@ -270,19 +267,14 @@ export class BookingAgentService {
     }
   }
 
-  // THE REPLY SCAN (spec §5.4). The reply is prose a patient reads and acts on, so it is checked
-  // for prices and absolute times that no tool in this session produced.
+  // THE REPLY SCAN (spec §5.4): the prose must not name an absolute time no tool returned.
   //
-  // NON-FATAL by design, unlike the ICD-10 layer's fatal code scan — and the difference is
-  // principled. There, an ungrounded code was the DELIVERABLE. Here the deliverable is the
-  // `proposal`, which is server-authored and already structurally impossible to fabricate; a
-  // wrong-sounding sentence next to a correct offer is a presentation flaw. So the reply is
-  // REPLACED with a safe fallback and logged, rather than turned into a 502 that throws away a
-  // valid booking offer.
+  // NON-FATAL, unlike the ICD-10 layer's fatal code scan — there the ungrounded code WAS the
+  // deliverable; here it is the server-authored `proposal`, so a wrong sentence beside a correct
+  // offer is a presentation flaw. Replace and log rather than 502 away a valid offer.
   //
-  // RESIDUAL GAP, stated rather than hidden: a relative time ("tomorrow afternoon") is not matched
-  // by this scan, and a hallucinated one would survive. The patient still sees the exact,
-  // server-authored terms in `proposal` before confirming, which is what makes that acceptable.
+  // RESIDUAL GAP: a relative time ("tomorrow afternoon") is not matched. The patient still sees the
+  // exact terms in `proposal` before confirming.
   private groundReply(raw: string, session: AgentSession, correlationId?: string): string {
     const reply = sanitizeUntrusted(raw, MAX_REPLY_CHARS);
     if (reply.length === 0) throw AgentOutputInvalidError;
@@ -300,9 +292,8 @@ export class BookingAgentService {
   // ── The human confirmation — NO LLM IN THIS PATH ──────────────────────────────────────────
   //
   // Everything here is server-authored: the proposal was built from real reads, stored under a
-  // server-generated id, and is bound to the caller's user id. The model's output does not appear
-  // anywhere in this method, which is precisely what makes an injected instruction or a
-  // hallucinated id unable to create a consultation.
+  // server-generated id, bound to the caller. No model output appears in this method, which is what
+  // makes an injected instruction or a hallucinated id unable to create a consultation.
   async confirm(params: AgentConfirmParams): Promise<Consultation> {
     if (!env.bookingAgent.enabled) throw AgentDisabledError;
 
@@ -405,6 +396,9 @@ export class BookingAgentService {
 // model cannot narrate a wall of text into the patient's screen.
 const MAX_REPLY_CHARS = 600;
 
+// ~4 chars per token, matching MAX_TOOL_RESULT_TOKENS below.
+const MAX_TOOL_RESULT_CHARS = 4_000;
+
 // Absolute date-times in the reply. Relative phrasing is deliberately out of scope (see the
 // residual gap noted on `groundReply`).
 const ISO_INSTANT_PATTERN = /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z?/g;
@@ -413,15 +407,26 @@ const SAFE_FALLBACK_REPLY =
   'I have the details ready below — please check the doctor, time and price before confirming.';
 
 // The worst-case TURN, in tokens — what the shared AI spend guard reserves BEFORE the loop runs.
-// Not a guess: the output ceiling times the model-call cap (every call may emit its maximum), plus
-// a flat allowance per call for the prompt — instructions, tool schemas and the accumulating tool
-// results, which the output ceiling says nothing about. Over-reserving is the SAFE direction:
-// reconcile refunds the difference the moment the turn ends, whereas under-reserving would let the
-// daily budget be exceeded by the very request that was supposed to be capped (ADR 0012).
-const PROMPT_ALLOWANCE_PER_CALL = 2_000;
+//
+// It must be a real CEILING, not a typical figure: the reservation is what makes the daily budget
+// unexceedable, so an under-estimate lets the very request that was supposed to be capped overshoot
+// it. Three components, each tied to a cap the loop actually enforces:
+//   • output   — every model call may emit its full ceiling;
+//   • prompt   — the fixed instructions plus the three tool schemas, on every call;
+//   • context  — tool results ACCUMULATE, and each one is re-sent on every later call, so the
+//                worst case is maxToolCalls x maxModelCalls, not maxToolCalls.
+// Tool results are themselves bounded by MAX_TOOL_RESULT_CHARS in the loop, which is what makes
+// the third term a bound rather than a hope. Over-reserving is safe: reconcile refunds the
+// difference the moment the turn ends (ADR 0012).
+const FIXED_PROMPT_TOKENS = 1_400;
+const MAX_TOOL_RESULT_TOKENS = 1_000;
 
 function worstCaseTurnTokens(): number {
-  return env.bookingAgent.maxModelCalls * (env.bookingAgent.maxOutputTokens + PROMPT_ALLOWANCE_PER_CALL);
+  const {maxModelCalls, maxToolCalls, maxOutputTokens} = env.bookingAgent;
+  return (
+    maxModelCalls * (maxOutputTokens + FIXED_PROMPT_TOKENS) +
+    maxModelCalls * maxToolCalls * MAX_TOOL_RESULT_TOKENS
+  );
 }
 
 // sha256(userId) — an abuse signal for the provider, never an identifier. Same contract as the

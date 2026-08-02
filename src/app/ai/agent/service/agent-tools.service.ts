@@ -14,19 +14,13 @@ import {
 } from '../prompt/booking-agent.prompt';
 import type {AgentProposal, AgentToolContext, AgentToolResult} from '../types';
 
-// THE TOOLS (docs/booking-agent/spec.md §5). Three of them, all READ-ONLY: none of these methods
-// writes a row, and there is deliberately no fourth that does. The model's most privileged action
-// is producing an OFFER the patient must confirm through a separate authenticated endpoint.
+// THE TOOLS (docs/booking-agent/spec.md §5). Three, all READ-ONLY — there is deliberately no fourth
+// that writes. Each runs through the SAME domain services the public API uses, so eligibility, the
+// never-store-slots computation, the horizon and tz handling are inherited, not re-implemented:
+// there is no privileged query path, and nothing the agent sees that the patient could not fetch.
 //
-// Every tool runs through the SAME domain services the public API uses — DoctorsDiscoveryService
-// and ScheduleService — so doctor eligibility (verified + accepting + not soft-deleted), the
-// never-store-slots computation, the booking horizon and the tz handling are inherited rather than
-// re-implemented. There is no privileged query path here, and nothing the agent can see that an
-// authenticated patient could not already fetch themselves.
-//
-// A rejected call returns `{ok:false, error}` — a NORMAL outcome the model reads and recovers from
-// by rephrasing or widening a date range. It is never an HTTP error: a 500 because the model passed
-// a malformed date would be absurd.
+// A rejected call returns `{ok:false, error}` — a normal outcome the model recovers from, never an
+// HTTP error.
 @injectable()
 export class AgentToolsService {
   constructor(
@@ -35,9 +29,6 @@ export class AgentToolsService {
     @inject(TOKENS.Logger) private readonly logger: Logger,
   ) {}
 
-  // Dispatch by name. An unknown name is a tool error rather than a throw — the provider only ever
-  // emits names we defined, so reaching this branch means a schema/definition drift, and the model
-  // recovering gracefully beats a 502.
   async run(name: string, args: Record<string, unknown>, ctx: AgentToolContext): Promise<AgentToolResult> {
     switch (name) {
       case TOOL_NAMES.searchDoctors:
@@ -47,6 +38,7 @@ export class AgentToolsService {
       case TOOL_NAMES.proposeBooking:
         return this.proposeBooking(args, ctx);
       default:
+        // A definition/schema drift. The model recovering gracefully beats a 502.
         this.logger.warn('Booking agent requested an unknown tool', {
           tool: name.slice(0, 40),
           correlationId: ctx.correlationId,
@@ -57,11 +49,9 @@ export class AgentToolsService {
 
   // ── search_doctors ────────────────────────────────────────────────────────────────────────
   //
-  // NO N+1 (CLAUDE.md §7, spec §7). The whole tool is FOUR queries regardless of how many doctors
-  // come back: one index-backed search, one batched `whereIn` for specialties, one batched
-  // `whereIn` for consultation types, and one batched Identity hydration. Written naively — a
-  // types read per doctor — this would be five extra round trips on a path the model may hit
-  // several times in a single turn.
+  // NO N+1 (CLAUDE.md §7): FOUR queries regardless of how many doctors come back — one indexed
+  // search, one batched `whereIn` for specialties, one for consultation types, one batched Identity
+  // hydration. A types read per doctor would be five extra round trips per turn.
   private async searchDoctors(
     args: Record<string, unknown>,
     ctx: AgentToolContext,
@@ -93,8 +83,7 @@ export class AgentToolsService {
 
     const doctors = page.data.map((view) => {
       const types = typesByDoctor.get(view.doctor.id) ?? [];
-      // GROUNDING: record everything we are about to show the model. Anything not recorded here
-      // cannot be used by a later tool call, full stop.
+      // GROUNDING: anything not recorded here cannot be used by a later tool call, full stop.
       ctx.grounding.doctorIds.push(view.doctor.publicId);
       for (const type of types) {
         ctx.grounding.typeKeys.push(`${view.doctor.publicId}|${type.publicId}`);
@@ -104,8 +93,8 @@ export class AgentToolsService {
 
       return {
         doctorId: view.doctor.publicId,
-        // UNTRUSTED: the display name comes from Identity and the bio is written by the doctor.
-        // Both are defanged and capped on the same terms as the patient's own message.
+        // UNTRUSTED — the bio is written by the doctor. Defanged on the same terms as the
+        // patient's own message.
         name: sanitizeUntrusted(view.displayName, MAX_DOCTOR_NAME_CHARS),
         bio: view.doctor.bio ? sanitizeUntrusted(view.doctor.bio, MAX_DOCTOR_BIO_CHARS) : null,
         specialties: view.specialties.map((s) => ({slug: s.slug, name: s.name})),
@@ -139,18 +128,16 @@ export class AgentToolsService {
     if (!doctorId || !typeId || !fromDate || !toDate) {
       return {ok: false, error: 'doctorId and typeId must be ids from search_doctors, and dates must be YYYY-MM-DD.'};
     }
-    // THE GROUNDING CHECK. A well-formed UUID the model invented is rejected HERE, before it can
-    // reach a query — the pattern the ICD-10 RAG layer established. The type is checked against the
-    // doctor, so a type belonging to another doctor is rejected even though both ids are real.
+    // THE GROUNDING CHECK. A well-formed UUID the model invented is rejected before it reaches a
+    // query. The type is checked AGAINST the doctor, so a real type on the wrong doctor also fails.
     if (!ctx.grounding.doctorIds.includes(doctorId)) {
       return {ok: false, error: 'That doctorId was not returned by search_doctors in this conversation. Search first.'};
     }
     if (!ctx.grounding.typeKeys.includes(`${doctorId}|${typeId}`)) {
       return {ok: false, error: 'That typeId does not belong to that doctor. Use a typeId from that doctor\'s consultationTypes.'};
     }
-    // The model asks for "the next few weeks"; the window cap is what keeps the tool inside the
-    // turn's latency budget. Rejecting is better than silently truncating — a silently shortened
-    // range makes the model tell the patient there is no availability when there is.
+    // Reject rather than silently shorten the range: a truncated window makes the model tell the
+    // patient there is no availability when there is.
     const spanDays = daysBetweenDates(fromDate, toDate);
     if (spanDays === null || spanDays <= 0 || spanDays > MAX_SLOT_DAYS) {
       return {
@@ -161,12 +148,11 @@ export class AgentToolsService {
 
     const result = await this.discovery.getSlots(doctorId, {from: fromDate, to: toDate, typeId});
 
-    // Cap what goes back to the model: a 7-day window at 30-minute slices is over a hundred
-    // entries, and every one of them is prompt tokens on EVERY subsequent call in the turn.
+    // Cap what goes back: every slot is prompt tokens on every later call in the turn.
     const slots = result.slots.slice(0, MAX_SLOTS_RETURNED).map((slot) => {
       const startsAt = slot.startsAt.toISOString();
-      // GROUNDING: only a slot we actually OFFERED can later be proposed. This is what stops the
-      // model rounding "14:47" to "15:00" and booking a time that was never free.
+      // GROUNDING: only an OFFERED slot can later be proposed — this is what stops the model
+      // rounding "14:47" to "15:00" and booking a time that was never free.
       ctx.grounding.slotKeys.push(`${doctorId}|${typeId}|${startsAt}`);
       ctx.grounding.quotedInstants.push(startsAt);
       return {startsAt, endsAt: slot.endsAt.toISOString()};
@@ -187,10 +173,9 @@ export class AgentToolsService {
 
   // ── propose_booking ───────────────────────────────────────────────────────────────────────
   //
-  // THE TERMINAL TOOL — and it WRITES NOTHING. It re-reads the doctor and the type, re-checks that
-  // the slot is genuinely still free, and returns an offer keyed by a server-generated id. The
-  // booking itself happens only when the patient confirms, through a separate endpoint that has no
-  // LLM in its path at all (spec §2).
+  // THE TERMINAL TOOL — and it WRITES NOTHING. It re-reads the doctor and type, re-checks the slot
+  // is still free, and returns an offer under a server-generated id. The booking happens only when
+  // the patient confirms, through an endpoint with no LLM in its path (spec §2).
   private async proposeBooking(
     args: Record<string, unknown>,
     ctx: AgentToolContext,
@@ -206,8 +191,7 @@ export class AgentToolsService {
       return {ok: false, error: 'Use a doctorId and typeId returned by search_doctors in this conversation.'};
     }
     // THE HEADLINE CHECK: the exact instant must be one this session OFFERED. A time the model
-    // computed, rounded, or read out of a doctor bio is rejected here — which is why no prompt rule
-    // about "only use real slots" is load-bearing.
+    // computed, rounded, or read out of a doctor bio is rejected here, not asked for in the prompt.
     if (!ctx.grounding.slotKeys.includes(`${doctorId}|${typeId}|${startsAt}`)) {
       return {
         ok: false,
@@ -215,23 +199,32 @@ export class AgentToolsService {
       };
     }
 
-    // Re-read rather than trust the grounding set's age: eligibility and the type can change
-    // between the search and the proposal, and showing a patient an offer that would fail at
-    // confirm time is worse than showing them nothing.
+    // Re-read rather than trust the grounding set's age: an offer that would fail at confirm time
+    // is worse than no offer.
     const view = await this.discovery.getPublicDoctor(doctorId, ctx.correlationId);
     const type = await this.schedules.getConsultationType(view.doctor.id, typeId);
     if (!type) {
       return {ok: false, error: 'That consultation type is no longer available.'};
     }
 
-    // Re-verify against a FRESH slot computation for that single day. This closes the window
-    // between the last `find_available_slots` call and now — someone else may have booked it, and
-    // the model would otherwise cheerfully offer a taken slot.
+    // Re-verify against a FRESH slot computation. This closes the window between the last
+    // `find_available_slots` call and now — someone else may have booked it, and the model would
+    // otherwise cheerfully offer a taken slot.
+    //
+    // THE WINDOW BRACKETS THE INSTANT BY A WHOLE DAY ON EACH SIDE, and that is not padding.
+    // `getSlots` interprets its `from`/`to` as calendar dates in the DOCTOR'S timezone, while the
+    // slot we are checking is a UTC instant. Deriving the date from `toISOString()` — the UTC
+    // calendar day — silently queries the wrong window wherever the two disagree: for a doctor in
+    // America/New_York a 20:00 local slot is 00:00Z the NEXT day, so the single-day window began
+    // after the slot and this tool answered "that slot has just been taken" for a slot that was
+    // free, permanently. Bracketing makes the check tz-agnostic without doing tz math here, and
+    // membership is still decided by an EXACT instant comparison, so the wider window cannot admit
+    // a slot that was never offered.
     const start = new Date(startsAt);
-    const day = start.toISOString().slice(0, 10);
+    const utcDay = start.toISOString().slice(0, 10);
     const fresh = await this.discovery.getSlots(doctorId, {
-      from: day,
-      to: addDays(day, 1),
+      from: addDays(utcDay, -1),
+      to: addDays(utcDay, 2),
       typeId,
     });
     if (!fresh.slots.some((slot) => slot.startsAt.getTime() === start.getTime())) {
@@ -275,25 +268,16 @@ export class AgentToolsService {
   }
 }
 
-// Plain CONSTANTS, not env vars — none of these is an operational dial, and every one of them is a
-// prompt-size decision rather than a deployment one.
-//
-// MAX_DOCTORS is small because every extra doctor is prompt tokens on EVERY remaining model call in
-// the turn, and a patient cannot meaningfully choose between twenty. MAX_SLOT_DAYS is tighter than
-// discovery's 14 for the same reason plus latency: the model asks for "next week".
+// Prompt-size decisions, not operational dials — hence constants, not env vars. All three are small
+// because everything they admit is re-sent as prompt tokens on every later call in the turn.
 const MAX_DOCTORS = 5;
-const MAX_SLOT_DAYS = 7;
-
-// A 7-day window at 15-minute granularity can exceed 200 slots. The model needs enough to offer a
-// real choice, not the whole calendar — and every slot beyond this is pure prompt cost on every
-// remaining call in the turn.
+const MAX_SLOT_DAYS = 7; // tighter than discovery's 14: the model asks for "next week"
 const MAX_SLOTS_RETURNED = 40;
 
 // ── Argument coercion ─────────────────────────────────────────────────────────────────────────
 //
-// The provider validates arguments against the tool's JSON Schema under `strict:true`. We validate
-// them AGAIN here, because a provider guarantee is not a security boundary — these values reach
-// domain services and, indirectly, SQL.
+// The provider already validates against the tool schema under `strict:true`. We validate AGAIN,
+// because a provider guarantee is not a security boundary.
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SLUG_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;

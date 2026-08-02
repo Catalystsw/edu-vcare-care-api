@@ -218,7 +218,11 @@ describe('BookingAgentService.turn — an open breaker never touches the budget'
   it('should reserve the WORST-CASE turn — every model call may emit its full output allowance', async () => {
     await service.turn(TURN);
 
-    const expected = env.bookingAgent.maxModelCalls * (env.bookingAgent.maxOutputTokens + 2_000);
+    // output ceiling + fixed prompt, per call, PLUS every bounded tool result re-sent on every
+    // later call — the third term is what makes this an actual ceiling rather than a typical figure.
+    const {maxModelCalls, maxToolCalls, maxOutputTokens} = env.bookingAgent;
+    const expected =
+      maxModelCalls * (maxOutputTokens + 1_400) + maxModelCalls * maxToolCalls * 1_000;
     expect(guard.reserve).toHaveBeenCalledWith(USER_ID, expected);
     // A whole TURN, not one call: strictly more than a single call's ceiling.
     expect(expected).toBeGreaterThan(env.bookingAgent.maxOutputTokens);

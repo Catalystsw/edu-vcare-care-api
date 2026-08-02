@@ -23,30 +23,25 @@ export interface LlmJsonRequest {
 
 // ── Tool calling (Phase-2d booking agent, docs/booking-agent/spec.md §4) ──────────────────────
 //
-// The SECOND shape this client supports. Structurally different from LlmJsonRequest in one way that
-// matters: a tool-calling turn is a CONVERSATION, so the caller supplies an ordered item list
-// instead of a single `input` string, and the client returns either tool calls to execute or the
-// final text. Everything else — bounded timeout, one bounded retry, accumulated usage, breaker,
-// sanitized errors, `store:false`, `user: sha256(userId)`, no `previous_response_id` — is shared
-// verbatim with `createJson`; there is exactly one retry loop in the client.
+// The second shape this client supports. It differs from LlmJsonRequest in one way that matters: a
+// tool-calling turn is a CONVERSATION, so the caller supplies an ordered item list instead of one
+// `input` string. Everything else — timeout, bounded retry, accumulated usage, breaker, sanitized
+// errors, `store:false`, `user: sha256(userId)` — is shared verbatim through the same retry loop.
 
-// One function the model may call. `parameters` is a JSON Schema; `strict` is always true at the
-// call site, so the provider itself rejects malformed arguments before we ever see them (the
-// server validates them AGAIN — a provider guarantee is not a security boundary).
+// One function the model may call. `strict` is always true at the call site, so the provider rejects
+// malformed arguments before we see them — and the server validates them AGAIN.
 export interface LlmToolDefinition {
   name: string;
   description: string;
   parameters: Readonly<Record<string, unknown>>;
 }
 
-// One item of the turn's conversation. `user` and `assistant` carry text; the other two are the
-// tool-calling round trip. Deliberately NOT the SDK's own union — the SDK's types stay inside
+// One item of the turn's conversation. Deliberately NOT the SDK's own union — SDK types stay inside
 // llm-client.ts so a provider object can never leak across the seam.
 export type LlmConversationItem =
   | {kind: 'user'; text: string}
   | {kind: 'assistant'; text: string}
-  // Echoed back verbatim from a previous `tool_calls` outcome. The provider requires the call it
-  // made to precede the output we produced for it.
+  // Echoed back verbatim: the provider requires its call to precede the output we produced for it.
   | {kind: 'tool_call'; callId: string; name: string; argumentsJson: string}
   | {kind: 'tool_result'; callId: string; outputJson: string};
 
@@ -60,17 +55,15 @@ export interface LlmToolRequest {
   timeoutMs?: number;
 }
 
-// One tool invocation the model asked for. `argumentsJson` is RAW, UNVALIDATED provider text — the
-// caller parses and validates it, and a parse failure is a tool error the model can recover from,
-// never a thrown 500.
+// `argumentsJson` is RAW, UNVALIDATED provider text: the caller parses it, and a parse failure is a
+// tool error the model recovers from, never a thrown 500.
 export interface LlmToolCall {
   callId: string;
   name: string;
   argumentsJson: string;
 }
 
-// A tool-calling turn ends in one of four states. `refused`/`incomplete` are identical to the
-// createJson outcomes; the split that matters is `tool_calls` (keep looping) vs `text` (done).
+// Four states. The split that matters is `tool_calls` (keep looping) vs `text` (done).
 export type LlmToolOutcome =
   | {
       kind: 'tool_calls';

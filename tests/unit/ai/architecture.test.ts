@@ -30,13 +30,14 @@ const ALLOWED_LLM_IMPORTERS = new Set([
   // search service would be the last consumer — it was wrong within the day. The invariant that
   // actually matters is not "how many" but "all inside app/ai", which the check below enforces.)
   path.join(SRC, 'app/ai/icd10/service/icd10-ask.service.ts'),
-  // Phase 2d (booking agent): the tool-calling turn. Three files touch the seam — the orchestrator
+  // Phase 2d (booking agent): the tool-calling turn. Four files touch the seam — the orchestrator
   // (which calls `createWithTools`) plus two type-only imports, the tool DEFINITIONS and the
-  // session's conversation-item type. All three are inside `app/ai/agent`, so Care core still holds
+  // session's conversation-item type. All are inside `app/ai/agent`, so Care core still holds
   // no reference to the provider: a patient booking manually is unaffected by an OpenAI outage.
   path.join(SRC, 'app/ai/agent/service/booking-agent.service.ts'),
   path.join(SRC, 'app/ai/agent/prompt/booking-agent.prompt.ts'),
   path.join(SRC, 'app/ai/agent/types.ts'),
+  path.join(SRC, 'app/ai/agent/service/agent-sessions.ts'),
 ]);
 
 function tsFilesUnder(dir: string): string[] {

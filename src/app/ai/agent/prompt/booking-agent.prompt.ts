@@ -1,23 +1,18 @@
 import type {LlmToolDefinition} from '../../../../lib/llm-client/types';
 
-// The booking agent's prompt + tool definitions (docs/booking-agent/spec.md §5).
-//
-// VERSIONED. Bumped on ANY change to the instructions or a tool schema, because a floating prompt
-// under a pinned model makes a quality regression un-attributable — the same rule the complaint
-// parser and the ICD-10 ask layer follow.
+// The booking agent's prompt + tool definitions (spec §5). VERSIONED — bumped on any change to the
+// instructions or a tool schema, so a quality regression stays attributable.
 export const BOOKING_AGENT_PROMPT_VERSION = 'v1';
 
-// The sentinel that delimits the UNTRUSTED channel. Stripped from every piece of caller- and
-// doctor-authored text before it is embedded, so nothing in the data can close the block early and
-// start issuing instructions. Exported because the sanitizer and its tests both need the list.
+// Delimits the UNTRUSTED channel. Stripped from every caller- and doctor-authored string, so
+// nothing in the data can close the block early and start issuing instructions.
 export const AGENT_SENTINELS = ['<<<PATIENT_MESSAGE', 'PATIENT_MESSAGE>>>', '<<<TOOL_DATA', 'TOOL_DATA>>>'] as const;
 
 // ── The TRUSTED channel ───────────────────────────────────────────────────────────────────────
 //
-// Patient text can never occupy this string. Note what it does NOT try to do: it does not ask the
-// model to "be careful with ids" or "only use real slots". Those are enforced server-side by the
-// grounding set, because a prompt rule is a request and a server check is a guarantee — the lesson
-// the ICD-10 RAG layer already paid for.
+// Patient text can never occupy this string. Note what it does NOT do: it never asks the model to
+// "only use real slots" — that is the grounding set's job, because a prompt rule is a request and a
+// server check is a guarantee.
 export const BOOKING_AGENT_INSTRUCTIONS = `You are the booking assistant for a virtual care platform. You help one patient find a suitable doctor and settle on a specific appointment time.
 
 HOW YOU WORK
@@ -40,10 +35,9 @@ YOUR REPLIES
 
 // ── Tool definitions ──────────────────────────────────────────────────────────────────────────
 //
-// `strict: true` is applied at the call site, which requires every property to be listed in
-// `required` and `additionalProperties: false`. Optional arguments are therefore modelled as
-// nullable-and-required — the provider's strict mode has no notion of an omitted key. The server
-// treats null as absent.
+// `strict: true` at the call site requires every property in `required` plus
+// `additionalProperties: false`, so optional arguments are modelled as nullable-and-required — the
+// provider's strict mode has no notion of an omitted key. The server treats null as absent.
 
 const SEARCH_DOCTORS: LlmToolDefinition = {
   name: 'search_doctors',
@@ -125,12 +119,10 @@ export const TOOL_NAMES = {
 
 // ── Untrusted-text handling ───────────────────────────────────────────────────────────────────
 
-// Normalize + DEFANG any text that did not come from us: the patient's message and every
-// doctor-authored string (name, bio, specialty label) that a tool result carries.
-//
-// Doctors write their own biographies. That makes a bio attacker-controlled text flowing straight
-// into the model's context, which is the one genuinely novel injection surface this module adds —
-// so it is stripped and capped on exactly the same terms as the patient's own message.
+// Normalize + DEFANG anything that did not come from us: the patient's message, and every
+// doctor-authored string a tool result carries. Doctors write their own bios, which makes a bio
+// attacker-controlled text flowing into the model's context — the one novel injection surface this
+// module adds, so it is treated exactly like the patient's own message.
 export function sanitizeUntrusted(raw: string, maxChars: number): string {
   let out = raw.normalize('NFKC');
   for (const sentinel of AGENT_SENTINELS) {
@@ -142,16 +134,13 @@ export function sanitizeUntrusted(raw: string, maxChars: number): string {
   return out.length > maxChars ? `${out.slice(0, maxChars)}…` : out;
 }
 
-// The patient's message, wrapped in the untrusted channel. The wrapper is cosmetic — the real
-// defence is that the model has no privileged tool to hijack — but it makes the boundary legible in
-// a captured prompt, which is what an incident review needs.
+// The wrapper is cosmetic — the real defence is that there is no privileged tool to hijack — but it
+// makes the boundary legible in a captured prompt.
 export function buildUserMessage(sanitized: string): string {
   return `<<<PATIENT_MESSAGE\n${sanitized}\nPATIENT_MESSAGE>>>`;
 }
 
-// Hard cap on the patient's message. Long enough for a real request ("I need a cardiologist who
-// speaks Arabic, ideally next Tuesday afternoon"), short enough that a pasted injection payload
-// does not fit.
+// Long enough for a real request, short enough that a pasted injection payload does not fit.
 export const MAX_MESSAGE_CHARS = 500;
 
 // Per-field caps for doctor-authored text inside a tool result.

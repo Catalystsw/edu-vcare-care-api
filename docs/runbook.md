@@ -4,9 +4,9 @@ owner: care-team
 service: care-service
 status: stable
 diataxis: how-to
-last_verified: 2026-07-31
-tags: [runbook, operations, on-call, how-to, ai, llm]
-related: [service-card, integration-and-resilience, observability, adr-0012]
+last_verified: 2026-08-02
+tags: [runbook, operations, on-call, how-to, ai, llm, booking-agent]
+related: [service-card, integration-and-resilience, observability, adr-0012, adr-0015]
 ---
 
 # Runbook — care-service
@@ -23,6 +23,7 @@ Operational doc for on-call. Task-oriented; assumes the service is deployed (or 
 | Upstream | Identity (`../vcare-identity-api`) via `/internal/users` — service-token flow |
 | Upstream (Phase-2a) | OpenAI Responses API — **only** for `/api/ai/*`; kill-switched, never probed by health (§6) |
 | Upstream (Phase-2b) | OpenAI Embeddings API — **only** for `/api/ai/icd10/*`; separately kill-switched, never probed by health (§7) |
+| Upstream (Phase-2d) | OpenAI Responses API **with tools** — **only** for `/api/ai/booking-agent/*`; separately kill-switched, up to 4 provider calls per request, never probed by health (§8) |
 | Scheduled job | `purge:ai` — daily 03:15 UTC, the 30-day `ai_inferences` retention window (§6.5) |
 | One-time job | `ingest:icd10` — loads the ICD-10-CM catalog; re-run per CDC fiscal year (§7.2) |
 
@@ -338,3 +339,141 @@ clinical bridge rests entirely on `text-embedding-3-large`'s own knowledge and i
 If doctors report that plain-language queries miss, that is this limitation — not a bug in the
 ranking. `ICD10_MIN_SCORE` (default `0.30`) is an untuned starting value; the remedies, in order, are
 tuning it, then a curated lay-term lexicon, then a `pg_trgm` hybrid arm.
+
+---
+
+## 8. Booking agent (Phase-2d) — tool calling
+
+`POST /api/ai/booking-agent/messages` and `POST /api/ai/booking-agent/bookings` (patient-only).
+Module: `src/app/ai/agent/`; provider seam: `LlmClient.createWithTools`. See
+[booking-agent/spec.md](./booking-agent/spec.md) and
+[ADR 0015](./adr/0015-booking-agent-tool-calling.md).
+
+**First thing to know:** **manual booking is completely unaffected by anything in this section.**
+`POST /consultations` does not touch this module — the dependency edge is one-way and enforced by an
+architectural test. If both are failing, they are unrelated until proven otherwise.
+
+**Second thing to know:** **the model cannot book.** All three tools are read-only, and a
+consultation is created only by the confirmation endpoint, which has no LLM in its path. A "the agent
+booked something wrong" report is therefore either (a) a bad *suggestion* the patient confirmed, or
+(b) not the agent at all. Check the audit trail before assuming (§8.5).
+
+### 8.1 The kill switch
+
+`BOOKING_AGENT_ENABLED=false` (the **default**) makes both endpoints return `503
+BookingAgentDisabled` with **no Redis access, no provider call, no row and no audit entry**. It is
+read at **boot**, so switching it needs a **restart/redeploy** — there is no runtime toggle. It is
+**independent** of `AI_ENABLED` and both ICD-10 switches: turning the agent off leaves complaint
+parsing and code search running.
+
+`BOOKING_AGENT_ENABLED=true` with a blank `OPENAI_KEY` **refuses to boot**. So does
+`BOOKING_AGENT_MAX_TOOL_CALLS < BOOKING_AGENT_MAX_MODEL_CALLS`.
+
+Use it when spend, a provider incident, or a prompt regression needs the surface gone now. Nothing
+else in Care changes.
+
+### 8.2 Budgets and limits are SHARED with complaint parsing
+
+This is the operationally important fact and it differs from ICD-10:
+
+| Control | Env | Shared with |
+|---|---|---|
+| per-user RPM | `AI_USER_RPM` (6) | `/ai/complaint-parses` — **separate key namespace** (`agent:rpm`), same limit value |
+| per-IP RPM | `AI_IP_RPM` (20) | same |
+| confirm RPM | `AI_USER_RPM` | its **own** namespace (`agent:confirm:rpm`) so a long chat cannot exhaust it |
+| daily token budget | `AI_USER_DAILY_TOKEN_BUDGET` / `AI_GLOBAL_DAILY_TOKEN_BUDGET` | **the same counters** as complaint parsing (`ai:tok:*`) |
+| circuit breaker | — | **the same breaker** as complaint parsing (`ai:breaker:state`) |
+
+**Consequences on-call must know:**
+
+- An agent turn reserves a **worst-case turn**, not a call:
+  `MAX_MODEL_CALLS × (MAX_OUTPUT_TOKENS + 2000)` = **11,200 tokens** at the defaults. A single user's
+  default 20,000-token daily budget is therefore **one guaranteed turn plus whatever the first turn
+  refunded** — reconcile refunds the difference immediately, and a real turn measured 4,700–6,000
+  tokens, so ~3 turns/day/user is the realistic number.
+- **Exhausting the AI budget takes complaint parsing down too**, and vice versa. If you raise
+  `AI_USER_DAILY_TOKEN_BUDGET` for the agent you are raising it for both. Splitting the counters is
+  the first lever if that becomes a problem (ADR 0015).
+- **There is no `ai_inferences` row per turn.** Agent spend is visible only in the structured log
+  line `Booking agent turn completed` (`totalTokens`, `turns`, `toolsUsed`, `proposed`, `latencyMs`,
+  `promptVersion`) and in the shared Redis counters — which cannot attribute spend to a surface. To
+  answer *"how much is the agent costing?"* today you must aggregate that log line.
+
+Agent-specific env (deploy-time, §8.1 restart rules apply):
+
+| Env | Default | Effect |
+|---|---|---|
+| `BOOKING_AGENT_MAX_MODEL_CALLS` | `4` | rounds per turn; **directly multiplies the reservation** |
+| `BOOKING_AGENT_MAX_TOOL_CALLS` | `8` | tool executions per turn; must be ≥ model calls |
+| `BOOKING_AGENT_TIMEOUT_MS` | `20000` | **per model call** — a turn's worst case is this × model calls |
+| `BOOKING_AGENT_MAX_OUTPUT_TOKENS` | `800` | per model call; also multiplies the reservation |
+
+### 8.3 Redis keys
+
+| Key | Holds | TTL |
+|---|---|---|
+| `agent:sess:<sessionId>` | the conversation: trimmed history (24 items), the grounding set, the live offer | 30 min, refreshed per turn |
+| `agent:prop:<proposalId>` | `{userId, proposal}` — the offer alone, for the confirm path | 10 min |
+| `agent:rpm:*` / `agent:confirm:rpm:*` | admission counters | 60 s |
+| `ai:tok:*`, `ai:breaker:state` | the **shared** AI budget + breaker (§6.2) | as §6.2 |
+
+Both TTLs are **constants in code, not env vars** — changing them is a code change.
+
+**Sessions fail closed.** If Redis is unreachable, a turn returns `404
+BookingAgentSessionNotFound` rather than starting a fresh, ungrounded conversation. That 404 looks
+odd for an infrastructure fault and is deliberate: an unmetered, ungrounded agent is worse than an
+unavailable one. Check `/api/health` if you see a burst of them.
+
+### 8.4 Triage — symptom → cause
+
+| Symptom | Likely cause | First action |
+|---|---|---|
+| `503 BookingAgentDisabled` | kill switch off (the default) | intended unless someone expected it on; check `BOOKING_AGENT_ENABLED` (§8.1) |
+| `503 BookingAgentUnavailable`, all callers | provider down/timeout, a deterministic provider `4xx` (bad key / unknown model / rejected tool schema), or the **shared** breaker open | check `ai:breaker:state`. If `/ai/complaint-parses` is also failing, it is the shared breaker or the provider, not this module. A `4xx` is a **config** problem |
+| **`502 BookingAgentLoopExhausted` rising** | the model is not converging: it hit `MAX_MODEL_CALLS` rounds or `MAX_TOOL_CALLS` tool calls without answering | **This is a prompt/cap problem, not a provider incident — that is why it has its own code.** Check the turn log lines for `toolsUsed`: a repeated single tool name means the model is retrying a rejected call (usually a grounding rejection — it is asking for a doctor or slot it was never shown), and the fix is prompt/tool-description work or a bumped `BOOKING_AGENT_MAX_TOOL_CALLS`, not a bigger budget. Raising the caps raises the per-turn **reservation** proportionally (§8.2) |
+| `502 BookingAgentOutputInvalid` | truncated turn (`MAX_OUTPUT_TOKENS` too low), or a healthy provider returning neither a tool call nor usable text | raise `BOOKING_AGENT_MAX_OUTPUT_TOKENS` (remember it multiplies the reservation); check `promptVersion` on the failing turns |
+| `422 BookingAgentRefused` | the model declined or the provider content-filtered | an outcome, not an error to fix. The refusal text is discarded by design |
+| `404 BookingAgentSessionNotFound` in bursts | Redis unreachable (fail-closed), **not** a client bug | check `GET /api/health` and Redis (§8.3) |
+| `404 BookingAgentProposalNotFound` | the 10-minute offer TTL expired, the offer was already confirmed, or the patient got a newer offer | expected; the client should ask the assistant again |
+| `409 BookingAgentProposalStale` / `409 SlotUnavailable` on confirm | the start time passed, or someone else took the slot between proposal and confirmation | expected. `SlotUnavailable` is the exclusion constraint doing its job — see §4 |
+| `429 AiDailyTokenBudgetExceeded` on the agent | the caller's **shared** AI quota, ~3 turns/day at the defaults | §8.2 before raising anything — it is complaint parsing's quota too |
+| `503 AiGlobalTokenBudgetExceeded` | platform-wide AI cap | §6.4. **Both** AI surfaces are affected |
+| "The agent booked the wrong thing" | almost always a bad *suggestion* the patient confirmed | the model cannot book (§8, second thing to know). Reconstruct from the audit trail (§8.5) |
+
+### 8.5 Reconstructing what the agent did
+
+Every proposal and every confirmation is audited, scalars only — no patient message, no doctor bio,
+no model prose.
+
+```sql
+-- every offer the agent made and every one that became a booking
+SELECT created_at, action, actor_user_id, entity_id,
+       metadata->>'proposalId'  AS proposal,
+       metadata->>'doctorId'    AS doctor,
+       metadata->>'startsAt'    AS starts_at,
+       metadata->>'price'       AS price,
+       metadata->>'promptVersion' AS prompt_version
+  FROM audit_logs
+ WHERE action IN ('agent.booking_proposed', 'agent.booking_confirmed')
+ ORDER BY id DESC LIMIT 50;
+```
+
+`entity_id` is **NULL** on `agent.booking_proposed` — a proposal is not a row in any table — and is
+the consultation's public id on `agent.booking_confirmed`. **This is the only way to tell an
+agent-created consultation from a manually-booked one**: the `consultations` row itself is identical
+by design.
+
+The conversation is **not** reconstructible: the message text is never persisted, and the session
+disappears from Redis within 30 minutes.
+
+### 8.6 When the breaker opens
+
+The breaker is **shared** with complaint parsing (`ai:breaker:state`). While it is open:
+
+- the agent returns `503 BookingAgentUnavailable`, and **no token reservation is taken** — the
+  breaker is checked *before* reserve, deliberately, so an outage cannot drain the daily budget;
+- `POST /ai/booking-agent/bookings` **still works**: it has no LLM in its path, so a patient holding a
+  live offer can still confirm it (within the 10-minute TTL);
+- manual booking, search and slots are untouched.
+
+The operator action is the provider-side one (§6.8) — there is no agent-specific breaker to reset.

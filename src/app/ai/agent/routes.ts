@@ -10,17 +10,12 @@ import {toMs} from '../../../pkg/utils/time';
 import type {BookingAgentController} from './controller/booking-agent.controller';
 import {BOOKING_AGENT_CONTROLLER} from './tokens';
 
-// Mounted at `/ai/booking-agent` by src/app/ai/routes.ts → `/api/ai/booking-agent/*`.
+// Mounted at `/ai/booking-agent` → `/api/ai/booking-agent/*`. Plain literal segments (CLAUDE.md §4):
+// Express 5 treats `:` as a parameter introducer, so `/bookings:confirm` would also match
+// `/bookingsXconfirm`.
 //
-// PATH NAMING: both segments are plain literals — no route parameters, nothing to escape. Express 5
-// (path-to-regexp v8) treats `:` as a PARAMETER introducer, so a custom-method form like
-// `/bookings:confirm` would compile to a pattern that also matches `/bookingsXconfirm`. Plural
-// nouns, per CLAUDE.md §4.
-//
-// PATIENT-ONLY, deny-by-default. Doctors and admins are excluded: this is a patient's own booking
-// flow, and an admin booking on a patient's behalf through a chat assistant is exactly the
-// unaudited-shadow-path this platform does not want. 403 from `restrictTo` is a ROLE denial on a
-// caller-scoped surface, which leaks nothing about any specific resource.
+// PATIENT-ONLY, deny-by-default — an admin booking on a patient's behalf through a chat assistant
+// is exactly the unaudited shadow path this platform does not want.
 export const bookingAgentRoutes = Router();
 
 function resolveController(): BookingAgentController {
@@ -29,28 +24,18 @@ function resolveController(): BookingAgentController {
 
 // POST /ai/booking-agent/messages — one conversational turn.
 //
-// Middleware order is load-bearing:
-//   1. authenticate                -> 401
-//   2. restrictTo('patient')       -> 403
-//   3-4. rateLimitStrict x2        -> 429 (+Retry-After) | 503. ADMISSION control stays in
-//        middleware so abusive traffic is rejected before ANY work, and before the token
-//        reservation in particular. The user layer runs first so one abusive account is stopped on
-//        its own key rather than consuming the shared IP budget. Both FAIL CLOSED: a surface that
-//        can run four provider calls per request must not become unmetered when Redis blinks.
-//   5. controller
+// Order: authenticate (401) → restrictTo (403) → two strict limiters (429/503) → controller. The
+// limiters stay in middleware so abusive traffic is rejected before any work; user before IP so one
+// account cannot consume the shared IP budget; both FAIL CLOSED.
 //
-// The TOKEN RESERVATION is deliberately NOT here — it lives in the service, after the kill switch
-// and the breaker check, so an open breaker never touches the budget.
-//
-// The RPM here is tighter than every other AI surface (default 6/min): one request is a whole
-// multi-call turn, so this limiter is the real spend valve.
+// The token reservation is deliberately NOT here — it lives in the service, after the breaker check,
+// so an open breaker never touches the budget.
 bookingAgentRoutes.post(
   '/messages',
   authenticate,
   restrictTo('patient'),
-  // `agent:rpm`, NOT a shared AI prefix. rateLimitStrict builds its key as `<keyPrefix>:<bucket>`
-  // and an explicit keyPrefix DISCARDS the limiter name, so sharing a prefix with complaint parsing
-  // would put both endpoints in one bucket and let the tighter cap silently govern both.
+  // `agent:rpm`, NOT the `ai:rpm` prefix: an explicit keyPrefix discards the limiter name, so a
+  // shared prefix would put the agent and complaint parsing in one bucket.
   rateLimitStrict('agent-message-user', {
     windowMs: toMs(1, 'm'),
     max: env.ai.userRpm,
@@ -66,19 +51,13 @@ bookingAgentRoutes.post(
   (req: Request, res: Response, next: NextFunction) => resolveController().sendMessage(req, res, next),
 );
 
-// POST /ai/booking-agent/bookings — the HUMAN CONFIRMATION. This is the state-changing endpoint,
-// and it is the one place in the module where a `consultations` row is created.
+// POST /ai/booking-agent/bookings — the HUMAN CONFIRMATION, and the only place in the module that
+// creates a `consultations` row. NO LLM is in this path, so no budget and no breaker apply.
 //
-// `idempotency({strict: true})` is MANDATORY here and nowhere else in the module: CLAUDE.md §10
-// requires a client `Idempotency-Key` on booking, and this endpoint IS a booking. Without it a
-// double-tapped "Confirm" — or a client retry after a timeout — books twice whenever the two
-// requests do not collide on the exclusion constraint.
-//
-// It carries its OWN rate limit rather than inheriting the message limiter's: a patient may send
-// many messages and confirm once, so sharing a bucket would let a long conversation exhaust the
-// allowance for the one request that actually matters.
-//
-// No token budget and no breaker apply — NO LLM IS IN THIS PATH.
+// `idempotency({strict: true})` because this IS a booking (CLAUDE.md §10): without it a
+// double-tapped Confirm books twice whenever the two requests miss the exclusion constraint. Its
+// own limiter bucket, so a long conversation cannot exhaust the allowance for the one request that
+// matters.
 bookingAgentRoutes.post(
   '/bookings',
   authenticate,
