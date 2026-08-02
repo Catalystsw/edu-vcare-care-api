@@ -478,13 +478,21 @@ path re-validates it either way).
 
 **Two trims run on every save**, and both are correctness, not housekeeping:
 
-- **History → the last 24 items, cut on a whole-turn boundary** (`trimToTurns`: take the tail, then
-  drop from the front until the first item is a `user` message). A blind `slice(-24)` can cut between
-  a `tool_call` and its `tool_result`, and the provider rejects a history containing an orphan of
-  either — a deterministic 4xx that would recur for the life of the session, surface as
-  `503 BookingAgentUnavailable`, and be logged at ERROR as a *misconfiguration*. One turn can push 18
-  items at the default caps, so two turns exceed the window and the cut lands mid-pair roughly half
-  the time. The grounding set — not the transcript — is what carries ids forward.
+- **History → the last 24 SPOKEN items** (`spokenTurnsOnly`: keep `user` and `assistant`, drop every
+  `tool_call` and `tool_result`, then take the tail). Tool traffic is per-turn scratch. Persisting it
+  bought nothing — the grounding set, not the transcript, is what carries ids forward — and cost
+  three separate things: tool payloads dominate the prompt and are re-sent on every call of every
+  later turn, which made the token reservation impossible to bound; and a `slice()` landing between a
+  `tool_call` and its `tool_result` yields a history the provider rejects outright, a deterministic
+  4xx that recurs for the life of the session and is logged as a *misconfiguration*.
+
+  **The trade-off is real and was measured:** with no tool results in the history the model re-runs
+  its lookups on a later turn — an observed second turn issued `search_doctors`,
+  `find_available_slots` *and* `propose_booking` where it previously issued only `propose_booking`.
+  That is more tool calls but a far smaller prompt, and it is the correct direction: the tools are
+  cheap indexed reads against our own database, whereas re-sent tool payloads are provider tokens
+  charged on every call. It also means a later turn always reasons over **fresh** availability
+  rather than a snapshot minutes old.
 - **Grounding → the last 400 entries per array** (§5.4).
 
 **The proposal is stored twice on purpose.** The confirm path is the security-critical one, and its
@@ -679,9 +687,9 @@ Session state in Redis means a turn costs **zero DB reads before the first tool 
     conversation. A failed **proposal** write is `503`, not 404.
 12. A malformed session record degrades to "no session" rather than an object with an absent
     grounding set.
-13. Saved history always begins at a `user` item, so a `tool_result` is never orphaned from its
-    `tool_call`; every grounding array is capped at 400 entries, so a long session cannot grow
-    without bound.
+13. Saved history contains only `user`/`assistant` items, so a `tool_result` can never be orphaned
+    from its `tool_call` and no tool payload survives into a later turn's prompt; every grounding
+    array is capped at 400 entries, so a long session cannot grow without bound.
 14. A new proposal **replaces** any earlier one; a turn with no proposal leaves the previous one
     standing.
 15. An offer can be confirmed **once** — it is consumed after the booking commits.

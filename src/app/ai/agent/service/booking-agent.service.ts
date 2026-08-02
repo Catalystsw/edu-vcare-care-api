@@ -409,10 +409,11 @@ export class BookingAgentService {
 // model cannot narrate a wall of text into the patient's screen.
 const MAX_REPLY_CHARS = 600;
 
-// ~4 chars per token, matching MAX_TOOL_RESULT_TOKENS below. Sized ABOVE what the per-tool caps can
-// actually produce (5 doctors with bios, or 20 slots with local times), so the backstop stays a
-// backstop — set too low it silently swallows a good result and the model burns its rounds retrying.
-const MAX_TOOL_RESULT_CHARS = 6_000;
+// ~4 chars per token, matching MAX_TOOL_RESULT_TOKENS below. Sized ABOVE the largest payload the
+// per-tool caps can produce — MEASURED, not estimated: 5 doctors x (240-char bio + 3 specialties +
+// 4 types) is ~6.4k chars, and 20 slots with local times is ~2.6k. Set too low it silently swallows
+// a good result and the model burns its rounds retrying, which is exactly how a live run failed.
+const MAX_TOOL_RESULT_CHARS = 8_000;
 
 // Absolute date-times in the reply. Relative phrasing is deliberately out of scope (see the
 // residual gap noted on `groundReply`).
@@ -436,13 +437,15 @@ const SAFE_FALLBACK_REPLY =
 // it. Three components, each tied to a cap the loop actually enforces:
 //   • output   — every model call may emit its full ceiling;
 //   • prompt   — the fixed instructions plus the three tool schemas, on every call;
-//   • context  — tool results ACCUMULATE, and each one is re-sent on every later call, so the
-//                worst case is maxToolCalls x maxModelCalls, not maxToolCalls.
+//   • context  — within a turn tool results ACCUMULATE and each is re-sent on every later call, so
+//                the worst case is maxToolCalls x maxModelCalls. NO carried-in history term is
+//                needed: the session persists only spoken turns, so tool payloads never survive
+//                into a later turn's prompt (agent-sessions.ts).
 // Tool results are themselves bounded by MAX_TOOL_RESULT_CHARS in the loop, which is what makes
 // the third term a bound rather than a hope. Over-reserving is safe: reconcile refunds the
 // difference the moment the turn ends (ADR 0012).
 const FIXED_PROMPT_TOKENS = 1_400;
-const MAX_TOOL_RESULT_TOKENS = 1_500;
+const MAX_TOOL_RESULT_TOKENS = 2_000;
 
 function worstCaseTurnTokens(): number {
   const {maxModelCalls, maxToolCalls, maxOutputTokens} = env.bookingAgent;

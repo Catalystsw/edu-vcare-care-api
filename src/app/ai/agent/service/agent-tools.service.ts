@@ -96,7 +96,12 @@ export class AgentToolsService {
         // patient's own message.
         name: sanitizeUntrusted(view.displayName, MAX_DOCTOR_NAME_CHARS),
         bio: view.doctor.bio ? sanitizeUntrusted(view.doctor.bio, MAX_DOCTOR_BIO_CHARS) : null,
-        specialties: view.specialties.map((s) => ({
+        // SLICED, not just mapped. MAX_DOCTORS bounds the doctor count, but nothing bounds a
+        // doctor's own specialties or offerings — a doctor with five consultation types and three
+        // specialties pushes the payload past the loop's result cap, which then swallows the whole
+        // result and makes the model burn its rounds. The caller cannot filter its way out of that,
+        // because its filters reduce doctors, not per-doctor size.
+        specialties: view.specialties.slice(0, MAX_SPECIALTIES_PER_DOCTOR).map((s) => ({
           slug: s.slug,
           name: sanitizeUntrusted(s.name, MAX_DOCTOR_NAME_CHARS),
         })),
@@ -105,7 +110,7 @@ export class AgentToolsService {
         consultationFee: view.doctor.consultationFee,
         currency: view.doctor.currency,
         timezone: view.doctor.timezone,
-        consultationTypes: types.map((type) => ({
+        consultationTypes: types.slice(0, MAX_TYPES_PER_DOCTOR).map((type) => ({
           typeId: type.publicId,
           name: sanitizeUntrusted(type.name, MAX_DOCTOR_NAME_CHARS),
           durationMinutes: type.durationMinutes,
@@ -276,6 +281,8 @@ export class AgentToolsService {
 // Prompt-size decisions, not operational dials — hence constants, not env vars. All three are small
 // because everything they admit is re-sent as prompt tokens on every later call in the turn.
 const MAX_DOCTORS = 5;
+const MAX_SPECIALTIES_PER_DOCTOR = 3;
+const MAX_TYPES_PER_DOCTOR = 4;
 const MAX_SLOT_DAYS = 7; // tighter than discovery's 14: the model asks for "next week"
 const MAX_SLOTS_RETURNED = 20;
 

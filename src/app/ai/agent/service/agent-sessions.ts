@@ -22,8 +22,8 @@ const PROPOSAL_PREFIX = 'agent:prop:';
 // would hang for tens of seconds rather than fail. Same ceiling as the AI spend guard.
 const REDIS_OP_TIMEOUT_MS = toMs(1, 's');
 
-// How many conversation items survive into the next turn. The grounding set — not the transcript —
-// is what carries ids forward, so a booking chat only needs the last few exchanges.
+// How many spoken items survive into the next turn — twelve exchanges, far more than a booking chat
+// needs, and cheap now that tool payloads are not among them.
 const MAX_HISTORY_ITEMS = 24;
 
 // The loop caps bound a TURN, not a session: one turn can add hundreds of slot keys, and a 30-minute
@@ -42,14 +42,16 @@ function trimGrounding(g: AgentGrounding): AgentGrounding {
   };
 }
 
-// Trim to a whole-turn boundary: drop from the front until the first item is a `user` message.
-// A blind `slice(-N)` can cut between a `tool_call` and its `tool_result`, and the provider rejects
-// a history with an orphan of either — which would 400 every remaining turn in the conversation
-// and surface as a false "misconfiguration" alarm.
-function trimToTurns(items: LlmConversationItem[]): LlmConversationItem[] {
-  const tail = items.slice(-MAX_HISTORY_ITEMS);
-  const firstUser = tail.findIndex((item) => item.kind === 'user');
-  return firstUser <= 0 ? tail : tail.slice(firstUser);
+// Persist ONLY the spoken turns. Tool calls and their results are per-turn scratch: the GROUNDING
+// SET carries every id forward, so replaying raw tool payloads into later turns buys nothing and
+// costs a great deal — they dominate the prompt, they are re-sent on every call of every subsequent
+// turn (which is what made the token reservation impossible to bound), and a `slice()` that lands
+// between a `tool_call` and its `tool_result` produces a history the provider rejects outright.
+// Dropping them removes all three problems at once.
+function spokenTurnsOnly(items: LlmConversationItem[]): LlmConversationItem[] {
+  return items
+    .filter((item) => item.kind === 'user' || item.kind === 'assistant')
+    .slice(-MAX_HISTORY_ITEMS);
 }
 
 // Constants, not env vars: a booking chat is dead long before 30 minutes, and a 10-minute-old offer
@@ -103,7 +105,7 @@ export class AgentSessions {
   async save(sessionId: string, session: AgentSession): Promise<void> {
     const trimmed: AgentSession = {
       ...session,
-      items: trimToTurns(session.items),
+      items: spokenTurnsOnly(session.items),
       grounding: trimGrounding(session.grounding),
     };
     try {

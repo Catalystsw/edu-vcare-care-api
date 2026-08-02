@@ -222,7 +222,7 @@ describe('BookingAgentService.turn — an open breaker never touches the budget'
     // later call — the third term is what makes this an actual ceiling rather than a typical figure.
     const {maxModelCalls, maxToolCalls, maxOutputTokens} = env.bookingAgent;
     const expected =
-      maxModelCalls * (maxOutputTokens + 1_400) + maxModelCalls * maxToolCalls * 1_500;
+      maxModelCalls * (maxOutputTokens + 1_400) + maxModelCalls * maxToolCalls * 2_000;
     expect(guard.reserve).toHaveBeenCalledWith(USER_ID, expected);
     // A whole TURN, not one call: strictly more than a single call's ceiling.
     expect(expected).toBeGreaterThan(env.bookingAgent.maxOutputTokens);
@@ -353,6 +353,13 @@ describe('BookingAgentService.turn — the tool-calling loop', () => {
     );
     expect(result.toolsUsed).toEqual(['search_doctors']);
     expect(result.reply).toBe('Dr Ada is available.');
+
+    // TOOL TRAFFIC IS PER-TURN SCRATCH. The grounding set carries every id forward, so raw tool
+    // payloads are NOT persisted: replaying them would dominate the next turn's prompt, make the
+    // token reservation unbounded, and risk a `slice()` orphaning a call from its result — a
+    // history the provider rejects outright.
+    const persisted = savedSession(result.sessionId).items;
+    expect(persisted.map((i) => i.kind)).toEqual(['user', 'assistant']);
 
     // The second provider call sees the call AND its output, in that order.
     const items = secondCallItems;

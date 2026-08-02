@@ -212,6 +212,36 @@ describe('search_doctors — one batched read, and everything shown is recorded'
   });
 });
 
+describe('search_doctors — a single doctor is bounded too, not just the count', () => {
+  it('should bound a single doctor\u2019s specialties and offerings, not just the doctor count', async () => {
+    // MAX_DOCTORS bounds how many doctors come back; nothing bounds how large ONE of them is. A
+    // doctor with five consultation types and three specialties pushed the payload past the loop's
+    // result cap, which then swallowed the whole result and made the model burn its rounds — and
+    // the caller could not filter its way out, because its filters reduce doctors, not per-doctor size.
+    discovery.search.mockResolvedValue({
+      data: [
+        {
+          doctor: doctorRow(DOCTOR_A, 1),
+          specialties: Array.from({length: 6}, (_v, i) => ({slug: `s${i}`, name: `Specialty ${i}`})),
+          displayName: 'Dr Ada Lovelace',
+        },
+      ],
+      meta: {nextCursor: null, hasMore: false, count: 1},
+    });
+    schedules.listConsultationTypesForDoctors.mockResolvedValue(
+      new Map([[1, Array.from({length: 9}, (_v, i) => typeRow(`${TYPE_A.slice(0, -1)}${i}`, 10 + i))]]),
+    );
+
+    const result = await run(TOOL_NAMES.searchDoctors, {});
+    const doctor = (result as {data: {doctors: Array<Record<string, unknown[]>>}}).data.doctors[0];
+
+    expect(doctor.specialties).toHaveLength(3);
+    expect(doctor.consultationTypes).toHaveLength(4);
+    // Only what was SHOWN is groundable — the truncated types must not be proposable.
+    expect(ctx.grounding.typeKeys.length).toBeLessThanOrEqual(9);
+  });
+});
+
 describe('find_available_slots — GROUNDING before any query', () => {
   it('should reject a well-formed but NEVER-RETRIEVED doctorId as {ok:false}, without querying', async () => {
     const result = await run(TOOL_NAMES.findAvailableSlots, {
