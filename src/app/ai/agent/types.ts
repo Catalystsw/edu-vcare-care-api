@@ -30,10 +30,10 @@ export interface AgentGrounding {
   // Slot starts actually OFFERED, as `<doctorId>|<typeId>|<ISO instant>`. A time the model rounded,
   // guessed, or read off a bio is not in here.
   slotKeys: string[];
-  // Every fee (minor units) and every ISO instant the tools emitted, for the reply prose scan.
-  // Bounded by the loop caps, so it cannot grow without limit.
-  quotedPrices: number[];
+  // Times the tools actually emitted — the ISO instant and the doctor-local `HH:MM` — checked
+  // against the reply prose. Trimmed on save, since the loop caps bound a TURN, not a session.
   quotedInstants: string[];
+  quotedLocalTimes: string[];
 }
 
 // A server-validated offer, held in the session AND under its own Redis key so confirm never loads
@@ -85,9 +85,9 @@ export interface AgentConfirmParams {
 
 // ── Tool plumbing ─────────────────────────────────────────────────────────────────────────────
 
-// `userId` comes from the JWT, never from a model argument — no tool schema takes a subject.
+// Deliberately carries no acting user: the tools read only the public discovery surface, and no
+// tool schema takes a subject, so the model cannot express "act as someone else".
 export interface AgentToolContext {
-  userId: number;
   grounding: AgentGrounding;
   correlationId?: string;
 }

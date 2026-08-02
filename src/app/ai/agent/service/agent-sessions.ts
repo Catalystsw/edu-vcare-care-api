@@ -3,9 +3,9 @@ import type {Logger} from '../../../../lib/logger/logger';
 import {redis} from '../../../../lib/redis/redis';
 import {withTimeout} from '../../../../pkg/utils/promise';
 import {toMs, toSeconds} from '../../../../pkg/utils/time';
-import {AgentSessionNotFoundError} from '../errors';
+import {AgentSessionNotFoundError, AgentUnavailableError} from '../errors';
 import type {LlmConversationItem} from '../../../../lib/llm-client/types';
-import type {AgentProposal, AgentSession} from '../types';
+import type {AgentGrounding, AgentProposal, AgentSession} from '../types';
 
 // The booking agent's ONLY Redis seam (spec §6). Two key families:
 //
@@ -25,6 +25,23 @@ const REDIS_OP_TIMEOUT_MS = toMs(1, 's');
 // How many conversation items survive into the next turn. The grounding set — not the transcript —
 // is what carries ids forward, so a booking chat only needs the last few exchanges.
 const MAX_HISTORY_ITEMS = 24;
+
+// The loop caps bound a TURN, not a session: one turn can add hundreds of slot keys, and a 30-minute
+// session at 6 turns/minute would otherwise accumulate tens of thousands — a multi-megabyte Redis
+// value rewritten every turn, scanned linearly on every grounding check. Keep the most recent
+// entries; an id the patient has moved on from is not one they will confirm.
+const MAX_GROUNDING_ENTRIES = 400;
+
+function trimGrounding(g: AgentGrounding): AgentGrounding {
+  const tail = <T>(xs: T[]): T[] => (xs.length > MAX_GROUNDING_ENTRIES ? xs.slice(-MAX_GROUNDING_ENTRIES) : xs);
+  return {
+    doctorIds: tail(g.doctorIds),
+    typeKeys: tail(g.typeKeys),
+    slotKeys: tail(g.slotKeys),
+    quotedInstants: tail(g.quotedInstants),
+    quotedLocalTimes: tail(g.quotedLocalTimes),
+  };
+}
 
 // Trim to a whole-turn boundary: drop from the front until the first item is a `user` message.
 // A blind `slice(-N)` can cut between a `tool_call` and its `tool_result`, and the provider rejects
@@ -51,7 +68,7 @@ export class AgentSessions {
     return {
       userId,
       items: [],
-      grounding: {doctorIds: [], typeKeys: [], slotKeys: [], quotedPrices: [], quotedInstants: []},
+      grounding: {doctorIds: [], typeKeys: [], slotKeys: [], quotedInstants: [], quotedLocalTimes: []},
       proposal: null,
       createdAtMs: Date.now(),
       turns: 0,
@@ -82,9 +99,14 @@ export class AgentSessions {
     return session;
   }
 
-  // Persist the session, trimming history to whole turns. The TTL is refreshed on every save.
+  // Persist the session, trimming BOTH history and the grounding set. The TTL is refreshed on
+  // every save.
   async save(sessionId: string, session: AgentSession): Promise<void> {
-    const trimmed: AgentSession = {...session, items: trimToTurns(session.items)};
+    const trimmed: AgentSession = {
+      ...session,
+      items: trimToTurns(session.items),
+      grounding: trimGrounding(session.grounding),
+    };
     try {
       await withTimeout(
         redis.set(
@@ -120,10 +142,12 @@ export class AgentSessions {
         REDIS_OP_TIMEOUT_MS,
       );
     } catch (err) {
+      // 503, NOT the session 404: this happens after a successful, already-paid-for turn, and
+      // telling the client its conversation does not exist would be a lie.
       this.logger.error('Agent proposal write failed (fail-closed)', {
         error: err instanceof Error ? err.message : String(err),
       });
-      throw AgentSessionNotFoundError;
+      throw AgentUnavailableError;
     }
   }
 
@@ -174,8 +198,8 @@ export class AgentSessions {
         !Array.isArray(g.doctorIds) ||
         !Array.isArray(g.typeKeys) ||
         !Array.isArray(g.slotKeys) ||
-        !Array.isArray(g.quotedPrices) ||
-        !Array.isArray(g.quotedInstants)
+        !Array.isArray(g.quotedInstants) ||
+        !Array.isArray(g.quotedLocalTimes)
       ) {
         return null;
       }

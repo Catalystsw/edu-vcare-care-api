@@ -30,7 +30,7 @@ WHAT YOU MUST NOT DO
 
 YOUR REPLIES
 - Short, plain, and specific. Two or three sentences.
-- Always render appointment times in the doctor's timezone exactly as the tool returned them, and name the timezone.
+- Quote appointment times using the localDate and localTime the slot tool returned, and name the timezone. Never convert a time yourself.
 - Always state the price and duration when you propose a booking, and say the patient still needs to confirm it.`;
 
 // ── Tool definitions ──────────────────────────────────────────────────────────────────────────
@@ -120,7 +120,7 @@ export const TOOL_NAMES = {
 // ── Untrusted-text handling ───────────────────────────────────────────────────────────────────
 
 // Normalize + DEFANG anything that did not come from us: the patient's message, and every
-// doctor-authored string a tool result carries. Doctors write their own bios, which makes a bio
+// doctor- or admin-authored string a tool result carries (name, bio, type name, specialty label). Doctors write their own bios, which makes a bio
 // attacker-controlled text flowing into the model's context — the one novel injection surface this
 // module adds, so it is treated exactly like the patient's own message.
 export function sanitizeUntrusted(raw: string, maxChars: number): string {

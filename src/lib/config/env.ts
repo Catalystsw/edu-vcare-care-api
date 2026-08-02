@@ -207,10 +207,8 @@ const schema = z.object({
         'required when AI_ENABLED, ICD10_SEARCH_ENABLED, ICD10_ASK_ENABLED or BOOKING_AGENT_ENABLED is true',
     });
   }
-  // The agent's `propose_booking` tool re-validates a slot before it will hand out a proposal, and
-  // it does so through the same computation discovery uses. A slot window wider than the model is
-  // allowed to request would let a proposal be validated against a range the tool can never show —
-  // so the two caps are kept consistent at BOOT rather than discovered per request.
+  // Every model call may request a tool, so a tool cap below the model cap would make the last
+  // rounds unable to act — a turn that can only narrate. Caught at BOOT rather than per request.
   if (v.BOOKING_AGENT_MAX_TOOL_CALLS < v.BOOKING_AGENT_MAX_MODEL_CALLS) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,

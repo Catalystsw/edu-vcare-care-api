@@ -349,7 +349,7 @@ describe('BookingAgentService.turn — the tool-calling loop', () => {
     expect(tools.run).toHaveBeenCalledWith(
       'search_doctors',
       {specialty: 'cardiology'},
-      expect.objectContaining({userId: USER_ID, correlationId: 'cid-agent'}),
+      expect.objectContaining({correlationId: 'cid-agent'}),
     );
     expect(result.toolsUsed).toEqual(['search_doctors']);
     expect(result.reply).toBe('Dr Ada is available.');
@@ -645,7 +645,7 @@ describe('BookingAgentService.turn — session ownership is 404, never 403', () 
             doctorIds: [DOCTOR_ID],
             typeKeys: [`${DOCTOR_ID}|${TYPE_ID}`],
             slotKeys: [`${DOCTOR_ID}|${TYPE_ID}|${SLOT_INSTANT}`],
-            quotedPrices: [5_000],
+            quotedLocalTimes: [],
             quotedInstants: [SLOT_INSTANT],
           },
           turns: 2,
@@ -689,7 +689,10 @@ describe('BookingAgentService — the acting user comes from the CALLER, never f
     // The arguments are passed through verbatim (the tool validates them), but the CONTEXT — the
     // only thing that reaches a query — carries the caller's own id.
     expect(args.userId).toBe(999);
-    expect(ctx.userId).toBe(USER_ID);
+    // The tool context carries NO acting user at all — there is no field for a smuggled id to
+    // land in, and the tools read only the public discovery surface.
+    expect(ctx).not.toHaveProperty('userId');
+    expect(Object.keys(ctx).sort()).toEqual(['correlationId', 'grounding']);
   });
 });
 

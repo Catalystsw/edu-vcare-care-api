@@ -8,6 +8,9 @@
 # a week of working hours and two consultation types) plus a patient profile, mints a patient JWT
 # against a throwaway keypair, boots the API, and then drives the full flow:
 #
+# Per-turn spend is NOT persisted: it lives in the structured log line and the Redis budget
+# counters. The durable record of the flow is `audit_logs` (agent.booking_proposed/confirmed).
+#
 #   turn 1  "I need a cardiologist next week"      -> search_doctors
 #   turn 2  "Book me the earliest slot"            -> find_available_slots + propose_booking
 #   confirm POST /ai/booking-agent/bookings        -> a REAL consultation, no LLM in the path
@@ -25,7 +28,8 @@ API_PORT=3311
 BASE="http://127.0.0.1:${API_PORT}/api"
 WORKDIR="$(cd "$(dirname "$0")/.." && pwd)"
 TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"; [ -n "${API_PID:-}" ] && kill "$API_PID" 2>/dev/null' EXIT
+LOG="${LOG:-/tmp/booking-agent-demo.log}"
+trap 'cp "$TMP/server.log" "$LOG" 2>/dev/null; rm -rf "$TMP"; [ -n "${API_PID:-}" ] && kill "$API_PID" 2>/dev/null' EXIT
 
 step() { printf '\n\033[1;36m── %s\033[0m\n' "$*"; }
 note() { printf '   %s\n' "$*"; }
@@ -166,10 +170,6 @@ curl -s -X POST "$BASE/ai/booking-agent/bookings" \
 step "AUDIT TRAIL"
 docker exec "$PG_NAME" psql -U postgres -d care -At \
   -c "SELECT action, entity_id, metadata->>'proposalId' FROM audit_logs WHERE action LIKE 'agent.%' ORDER BY id;"
-
-step "SPEND LOG (ai_inferences)"
-docker exec "$PG_NAME" psql -U postgres -d care -At \
-  -c "SELECT kind, status, input_tokens, output_tokens, latency_ms FROM ai_inferences WHERE kind='booking_agent_turn' ORDER BY id;"
 
 step "Reproduce by hand"
 cat <<EOF

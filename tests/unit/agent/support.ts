@@ -82,7 +82,7 @@ export function makeSession(overrides: Partial<AgentSession> = {}): AgentSession
   return {
     userId: 42,
     items: [],
-    grounding: {doctorIds: [], typeKeys: [], slotKeys: [], quotedPrices: [], quotedInstants: []},
+    grounding: {doctorIds: [], typeKeys: [], slotKeys: [], quotedInstants: [], quotedLocalTimes: []},
     proposal: null,
     createdAtMs: Date.now(),
     turns: 0,

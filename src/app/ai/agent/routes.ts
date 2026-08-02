@@ -30,6 +30,9 @@ function resolveController(): BookingAgentController {
 //
 // The token reservation is deliberately NOT here — it lives in the service, after the breaker check,
 // so an open breaker never touches the budget.
+//
+// Shares AI_USER_RPM/AI_IP_RPM with complaint parsing (its own BUCKET, the same numbers), which is
+// tight for this surface: one request is a whole multi-call turn.
 bookingAgentRoutes.post(
   '/messages',
   authenticate,

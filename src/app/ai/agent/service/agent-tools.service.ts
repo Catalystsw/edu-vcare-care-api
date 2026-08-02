@@ -2,6 +2,7 @@ import {randomUUID} from 'crypto';
 import {inject, injectable} from 'tsyringe';
 import {TOKENS} from '../../../../lib/di/tokens';
 import type {Logger} from '../../../../lib/logger/logger';
+import {addTime, toMs, toWallClockParts} from '../../../../pkg/utils/time';
 import type {DoctorsDiscoveryService} from '../../../doctors-discovery/service/doctors-discovery.service';
 import {DOCTORS_DISCOVERY_TOKENS} from '../../../doctors-discovery/tokens';
 import type {ScheduleService} from '../../../schedules/service/schedule.service';
@@ -87,9 +88,7 @@ export class AgentToolsService {
       ctx.grounding.doctorIds.push(view.doctor.publicId);
       for (const type of types) {
         ctx.grounding.typeKeys.push(`${view.doctor.publicId}|${type.publicId}`);
-        ctx.grounding.quotedPrices.push(type.price);
       }
-      ctx.grounding.quotedPrices.push(view.doctor.consultationFee);
 
       return {
         doctorId: view.doctor.publicId,
@@ -97,7 +96,10 @@ export class AgentToolsService {
         // patient's own message.
         name: sanitizeUntrusted(view.displayName, MAX_DOCTOR_NAME_CHARS),
         bio: view.doctor.bio ? sanitizeUntrusted(view.doctor.bio, MAX_DOCTOR_BIO_CHARS) : null,
-        specialties: view.specialties.map((s) => ({slug: s.slug, name: s.name})),
+        specialties: view.specialties.map((s) => ({
+          slug: s.slug,
+          name: sanitizeUntrusted(s.name, MAX_DOCTOR_NAME_CHARS),
+        })),
         languages: view.doctor.languages,
         yearsExperience: view.doctor.yearsExperience,
         consultationFee: view.doctor.consultationFee,
@@ -151,11 +153,16 @@ export class AgentToolsService {
     // Cap what goes back: every slot is prompt tokens on every later call in the turn.
     const slots = result.slots.slice(0, MAX_SLOTS_RETURNED).map((slot) => {
       const startsAt = slot.startsAt.toISOString();
+      // The DOCTOR-LOCAL wall clock is rendered HERE, not by the model. The prompt tells it to quote
+      // local times, and a model that converted a UTC instant itself would be stating a time no tool
+      // returned — the one thing the whole design forbids, and the prose scan would reject it.
+      const local = toWallClockParts(slot.startsAt, result.doctorTimezone);
       // GROUNDING: only an OFFERED slot can later be proposed — this is what stops the model
       // rounding "14:47" to "15:00" and booking a time that was never free.
       ctx.grounding.slotKeys.push(`${doctorId}|${typeId}|${startsAt}`);
       ctx.grounding.quotedInstants.push(startsAt);
-      return {startsAt, endsAt: slot.endsAt.toISOString()};
+      ctx.grounding.quotedLocalTimes.push(local.time);
+      return {startsAt, endsAt: slot.endsAt.toISOString(), localDate: local.date, localTime: local.time};
     });
 
     return {
@@ -240,14 +247,13 @@ export class AgentToolsService {
       typeId,
       typeName: sanitizeUntrusted(type.name, MAX_DOCTOR_NAME_CHARS),
       startsAt,
-      endsAt: new Date(start.getTime() + type.durationMinutes * 60_000).toISOString(),
+      endsAt: addTime(type.durationMinutes, 'm', start).toISOString(),
       durationMinutes: type.durationMinutes,
       price: type.price,
       currency: view.doctor.currency,
       doctorTimezone: view.doctor.timezone,
       createdAtMs: Date.now(),
     };
-    ctx.grounding.quotedPrices.push(proposal.price);
     ctx.grounding.quotedInstants.push(proposal.startsAt, proposal.endsAt);
 
     return {
@@ -272,7 +278,7 @@ export class AgentToolsService {
 // because everything they admit is re-sent as prompt tokens on every later call in the turn.
 const MAX_DOCTORS = 5;
 const MAX_SLOT_DAYS = 7; // tighter than discovery's 14: the model asks for "next week"
-const MAX_SLOTS_RETURNED = 40;
+const MAX_SLOTS_RETURNED = 20;
 
 // ── Argument coercion ─────────────────────────────────────────────────────────────────────────
 //
@@ -325,11 +331,9 @@ function daysBetweenDates(from: string, to: string): number | null {
   const a = new Date(`${from}T00:00:00.000Z`).getTime();
   const b = new Date(`${to}T00:00:00.000Z`).getTime();
   if (Number.isNaN(a) || Number.isNaN(b)) return null;
-  return Math.round((b - a) / 86_400_000);
+  return Math.round((b - a) / toMs(1, 'd'));
 }
 
 function addDays(date: string, days: number): string {
-  return new Date(new Date(`${date}T00:00:00.000Z`).getTime() + days * 86_400_000)
-    .toISOString()
-    .slice(0, 10);
+  return addTime(days, 'd', new Date(`${date}T00:00:00.000Z`)).toISOString().slice(0, 10);
 }

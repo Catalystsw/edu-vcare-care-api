@@ -300,6 +300,13 @@ Returns at most **40** slots (`MAX_SLOTS_RETURNED`) plus `doctorTimezone`, `dura
 `truncated` flag. The cap exists because a 7-day window at 15-minute granularity can exceed 200
 entries, and every one of them is prompt tokens on **every** remaining model call in the turn.
 
+Each slot carries **four** fields: `startsAt`, `endsAt` (UTC instants) **and `localDate` /
+`localTime` — the doctor-local wall clock, rendered server-side** by `toWallClockParts`. That is not
+a convenience: the prompt requires the patient to be given times in the doctor's timezone, and a
+model converting a UTC instant itself would be stating a time no tool returned — the one thing the
+design forbids, and something the reply scan would then reject. Rendering it here is what makes the
+rule followable. Both the instant and the local `HH:MM` go into the grounding set.
+
 ### 5.3 `propose_booking(doctorId, typeId, startsAt)` — the terminal tool
 
 **It writes nothing.** It re-reads the doctor (`getPublicDoctor`) and the type
@@ -315,6 +322,17 @@ arguments**. The fresh re-computation closes the window between the last `find_a
 and now: someone else may have taken the slot, and the model would otherwise cheerfully offer it
 (`{ok:false, error:"That slot has just been taken…"}`).
 
+**The re-check window brackets the instant by a whole day on each side** — `[utcDay−1, utcDay+2)` —
+and that is not padding. `getSlots` interprets `from`/`to` as calendar dates in the **doctor's**
+timezone, while the value being checked is a UTC instant. Deriving the window from `toISOString()`
+(the UTC calendar day) queries the wrong range wherever the two disagree: for a doctor in
+`America/New_York` a 20:00 local slot is `00:00Z` the *next* day, so a single-day window began after
+the slot and this tool answered *"that slot has just been taken"* for a slot that was free —
+permanently, for every eastern and western offset that crosses UTC midnight. Bracketing makes the
+check tz-agnostic without doing tz math here, and membership is still decided by an **exact instant
+comparison**, so the wider window cannot admit a slot that was never offered. (Found in review; see
+[tasks.md](./tasks.md).)
+
 The tool result also carries a `note` telling the model to state doctor, time, duration and price and
 that the patient must confirm.
 
@@ -326,16 +344,22 @@ therefore records everything the tools have shown the model:
 
 ```ts
 interface AgentGrounding {
-  doctorIds: string[];       // doctor_profiles.public_id returned by search_doctors
-  typeKeys: string[];        // `${doctorId}|${typeId}` — a type is bound to ITS doctor
-  slotKeys: string[];        // `${doctorId}|${typeId}|${ISO instant}` — slots actually OFFERED
-  quotedPrices: number[];    // every fee/price emitted (minor units)
-  quotedInstants: string[];  // every ISO instant emitted
+  doctorIds: string[];         // doctor_profiles.public_id returned by search_doctors
+  typeKeys: string[];          // `${doctorId}|${typeId}` — a type is bound to ITS doctor
+  slotKeys: string[];          // `${doctorId}|${typeId}|${ISO instant}` — slots actually OFFERED
+  quotedInstants: string[];    // every ISO instant emitted — checked by the reply scan
+  quotedLocalTimes: string[];  // every doctor-local `HH:MM` the slot tool rendered
 }
 ```
 
-Arrays rather than `Set`s because the session round-trips through JSON; the lookups are over a
-handful of entries.
+Arrays rather than `Set`s because the session round-trips through JSON. **Each array is trimmed to
+its most recent 400 entries on every save** (`MAX_GROUNDING_ENTRIES`): the loop caps bound a *turn*,
+not a session, so one turn can add hundreds of slot keys and a 30-minute session at 6 turns/minute
+would otherwise grow into a multi-megabyte Redis value rewritten every turn and scanned linearly on
+every check. An id the patient has moved on from is not one they will confirm.
+
+There is **no `quotedPrices`**: prices are not grounded and the reply scan does not check them
+(§6.4).
 
 | Check | Where | On failure |
 |---|---|---|
@@ -373,8 +397,9 @@ written into both audit rows and the turn log line.
 The system prompt (`BOOKING_AGENT_INSTRUCTIONS`) covers how to work (search → slots → propose; ask
 **one** clarifying question when vague), what not to do (never invent doctors/prices/times; **no
 medical advice, no diagnosis**; emergencies → tell the patient to contact emergency services and stop
-booking; tool text is DATA), and reply style (2–3 sentences, always render times in the doctor's
-timezone and name it, always state price + duration + that confirmation is required).
+booking; tool text is DATA), and reply style (2–3 sentences; **quote times using the `localDate` /
+`localTime` the slot tool returned, name the timezone, and never convert a time yourself**; always
+state price + duration + that confirmation is required).
 
 Note what it does **not** try to do: it does not ask the model to "be careful with ids" or "only use
 real slots". Those are the grounding set's job.
@@ -390,7 +415,12 @@ real slots". Those are the grounding set's job.
 NFKC normalize → strip the four sentinels (`<<<PATIENT_MESSAGE`, `PATIENT_MESSAGE>>>`, `<<<TOOL_DATA`,
 `TOOL_DATA>>>`) → drop control characters → collapse whitespace → hard cap with an ellipsis.
 
-Caps: patient message **500**, doctor/type name **80**, doctor bio **240**, reply **600**.
+Caps: patient message **500**, doctor/type name **80**, doctor bio **240**, specialty name **80**,
+reply **600**. One further cap lives in the loop rather than the sanitizer: a serialized tool result
+above **`MAX_TOOL_RESULT_CHARS` (4,000)** is **replaced** — not truncated — by
+`{ok:false, error:"That result was too large. Narrow the search."}`. Cutting JSON mid-object would
+hand the model an unparseable fragment, and the cap is what makes the reservation's context term
+(§7.3) a bound rather than a hope.
 
 **The genuinely novel attack surface here is that doctors write their own bios** — attacker-controlled
 text flowing into the model's context inside a tool result. It is defanged and capped on exactly the
@@ -416,15 +446,21 @@ offer is a presentation flaw. So the reply is **replaced** with a fixed safe fal
 *"I have the details ready below — please check the doctor, time and price before confirming."* — and
 a `warn` is logged, rather than turning a valid booking offer into a 502.
 
+A doctor-local `HH:MM` in the prose is deliberately **not** treated as suspicious: the slot tool
+renders those itself (§5.2), precisely so the model never has to convert one.
+
 **Residual gaps, stated rather than hidden:**
 
 1. **Relative times are not matched.** "tomorrow afternoon" or "next Tuesday at 3" is not an ISO
    instant, so a hallucinated one survives the scan. What makes that acceptable is that the patient
    sees the exact, server-authored terms in `proposal` before confirming — and confirmation carries
    no times at all.
-2. **Prices are collected but not scanned.** `grounding.quotedPrices` is populated by every tool, and
-   the scan currently matches instants only. A fabricated price in prose would survive on the same
-   terms as (1).
+2. **Prices are not scanned at all.** The earlier `quotedPrices` grounding array was removed rather
+   than wired up (the structured `proposal` is the authority). A model that says *"that will be $50"*
+   when the fee is 45000 minor units passes untouched, on the same terms as (1).
+3. **`quotedLocalTimes` is collected but not scanned.** The slot tool records every local `HH:MM` it
+   rendered, and `groundReply` checks only `quotedInstants`. A hallucinated local time is therefore
+   not caught either — the data to catch it exists, the check does not.
 
 ## 7. Session state, guards and the loop
 
@@ -437,8 +473,18 @@ a `warn` is logged, rather than turning a valid booking offer into a 502.
 
 Both TTLs are **plain constants, not env vars** — neither is an operational dial. A booking chat is
 dead long before 30 minutes, and an offer sitting for 10 is more likely stale than useful (the confirm
-path re-validates it either way). History is trimmed to the last **24** items on every save; the
-grounding set — not the transcript — is what carries ids forward.
+path re-validates it either way).
+
+**Two trims run on every save**, and both are correctness, not housekeeping:
+
+- **History → the last 24 items, cut on a whole-turn boundary** (`trimToTurns`: take the tail, then
+  drop from the front until the first item is a `user` message). A blind `slice(-24)` can cut between
+  a `tool_call` and its `tool_result`, and the provider rejects a history containing an orphan of
+  either — a deterministic 4xx that would recur for the life of the session, surface as
+  `503 BookingAgentUnavailable`, and be logged at ERROR as a *misconfiguration*. One turn can push 18
+  items at the default caps, so two turns exceed the window and the cut lands mid-pair roughly half
+  the time. The grounding set — not the transcript — is what carries ids forward.
+- **Grounding → the last 400 entries per array** (§5.4).
 
 **The proposal is stored twice on purpose.** The confirm path is the security-critical one, and its
 own narrow key means it never deserializes model-influenced conversation history at all: it reads a
@@ -450,11 +496,14 @@ yours" would confirm to an attacker that a guessed session id is live (CLAUDE.md
 
 **Fail closed, everywhere.** Every Redis op is bounded at **1 s** (`ioredis` queues commands and
 retries the *connection*, so an unbounded await would hang for tens of seconds). A failed session
-read **or write**, and a failed proposal write, all raise `404` rather than silently starting a fresh
-conversation: a session whose grounding set cannot be trusted is exactly the thing this module exists
-to prevent, so a Redis outage is an unavailable agent, never an ungrounded one. Proposal **delete** is
-the one best-effort operation — the real double-book defences are strict idempotency and the exclusion
-constraint, so a lost delete costs a redundant 409, never a duplicate consultation.
+read **or write** raises `404` rather than silently starting a fresh conversation: a session whose
+grounding set cannot be trusted is exactly the thing this module exists to prevent, so a Redis outage
+is an unavailable agent, never an ungrounded one. A failed **proposal write** is also fail-closed but
+raises **`503 BookingAgentUnavailable`**, not the session 404 — it happens after a successful,
+already-paid-for turn, and telling the client its conversation does not exist would be a lie.
+Proposal **delete** is the one best-effort operation — the real double-book defences are strict
+idempotency and the exclusion constraint, so a lost delete costs a redundant 409, never a duplicate
+consultation.
 
 Session JSON is parsed with a **shape check**, not a bare cast: a truncated or hand-edited entry
 degrades to "no session" instead of producing an object with an undefined grounding set, which would
@@ -476,23 +525,36 @@ kill switch → sanitize → session load/create (ownership) → breaker → res
 
 ### 7.3 The loop caps and the worst-case-turn reservation
 
-The loop is bounded on **both axes, because they fail differently**: a model that keeps re-calling one
-tool is caught by the tool cap; one that alternates narration with calls is caught by the model-call
-cap. Exhausting either raises `502 BookingAgentLoopExhausted` — its **own** code rather than a generic
-502, because the operator response is different (a prompt or cap-tuning problem, not a provider
-incident).
+The loop is bounded on **three** axes — model calls, tool calls, and wall clock — because they fail
+differently: a model that keeps re-calling one tool is caught by the tool cap; one that alternates
+narration with calls by the model-call cap; a slow provider by the turn deadline (§7.5). Exhausting
+any of them raises `502 BookingAgentLoopExhausted` — its **own** code rather than a generic 502,
+because the operator response is different (a prompt or cap-tuning problem, not a provider incident).
 
-The spend guard reserves a **worst-case turn**, not one call:
+The spend guard reserves a **worst-case turn**, not one call, and it must be a real **ceiling**: the
+reservation is what makes the daily budget unexceedable, so an under-estimate would let the very
+request that was supposed to be capped overshoot it. Three terms, each tied to a cap the loop
+actually enforces:
 
 ```
-worstCase = BOOKING_AGENT_MAX_MODEL_CALLS × (BOOKING_AGENT_MAX_OUTPUT_TOKENS + 2000)
-          = 4 × (800 + 2000) = 11,200 tokens at the defaults
+worstCase = maxModelCalls × (maxOutputTokens + FIXED_PROMPT_TOKENS)      // output + fixed prompt
+          + maxModelCalls × maxToolCalls × MAX_TOOL_RESULT_TOKENS        // accumulating context
+          = 4 × (800 + 1400) + 4 × 8 × 1000
+          = 40,800 tokens at the defaults
 ```
 
-The flat `PROMPT_ALLOWANCE_PER_CALL = 2000` covers what the output ceiling says nothing about:
-instructions, tool schemas, and the **accumulating** tool results. Over-reserving is the safe
-direction — reconcile refunds the difference the moment the turn ends, whereas under-reserving would
-let the daily budget be exceeded by the very request that was supposed to cap it
+- **output** — every model call may emit its full ceiling;
+- **prompt** — the fixed instructions plus the three tool schemas, re-sent on every call
+  (`FIXED_PROMPT_TOKENS = 1400`);
+- **context** — tool results **accumulate** and are re-sent on every later call, so the worst case is
+  `maxToolCalls × maxModelCalls`, not `maxToolCalls`. `MAX_TOOL_RESULT_CHARS` (§6.2) is what makes
+  this term a bound rather than a hope.
+
+An earlier flat allowance (`maxModelCalls × (maxOutputTokens + 2000)` = 11,200) was **not** a ceiling
+— review arithmetic showed a realistic 2-search/6-slot turn reaching ~15,000 input tokens across the
+turn — so reconcile would have `INCRBY`d the shortfall *after* the spend, exceeding the daily budget
+by exactly the request that was supposed to be capped. Over-reserving is the safe direction:
+reconcile refunds the difference the moment the turn ends
 ([ADR 0012](../adr/0012-token-budget-reserve-reconcile.md)).
 
 ### 7.4 Budgets and limits are the AI module's, reused
@@ -507,16 +569,35 @@ One patient-facing AI budget is easier to reason about, and to raise mid-inciden
 guard's `reserve()` already takes a per-call worst case, which is the only thing that actually
 differs between an agent turn and a complaint parse.
 
+**The sizing was revisited when the reservation was.** At the old default
+(`AI_USER_DAILY_TOKEN_BUDGET = 20,000`) a single 40,800-token reservation would not have fit at all,
+and even the earlier 11,200 figure left a patient ~4 turns/day while transiently consuming 56% of the
+budget the complaint parser depends on — one agent turn in flight could 429 a parse. The default is
+therefore now **150,000** (`src/lib/config/env.ts`).
+
 **Consequence, stated honestly: there is no `ai_inferences` row per turn.** A turn's spend is visible
 only in (a) the structured `Booking agent turn completed` log line and (b) the Redis reservation
 counters. There is no durable, queryable per-turn spend record the way complaint parsing has one.
 See [tasks.md](./tasks.md) deviation 3.
 
-### 7.5 Timeouts
+### 7.5 Timeouts — a per-call override *and* a whole-turn deadline
 
-`BOOKING_AGENT_TIMEOUT_MS` (default 20 s) is a **per-model-call** override of `OPENAI_TIMEOUT_MS`. A
-turn's worst case is therefore that timeout × `MAX_MODEL_CALLS`, plus tool work. There is no
-whole-turn deadline in the code — the caps are the bound.
+`BOOKING_AGENT_TIMEOUT_MS` (default 20 s) is a **per-model-call** override of `OPENAI_TIMEOUT_MS`.
+The round cap alone would allow `maxModelCalls × timeoutMs` plus tool work — over a minute of a
+patient watching a spinner — so the loop also computes **one wall-clock budget for the whole turn**:
+
+```
+TURN_DEADLINE_MS   = 45 s     // chosen to stay inside a typical client/proxy read timeout
+MIN_ROUND_BUDGET_MS = 2 s     // the smallest slice worth starting a round with
+```
+
+Each round is issued with `timeoutMs = min(BOOKING_AGENT_TIMEOUT_MS, remaining budget)`, so **a slow
+first round shortens the rest rather than extending the request**. A round that cannot be started
+inside `MIN_ROUND_BUDGET_MS` raises `502 BookingAgentLoopExhausted` — the same code as a cap
+exhaustion, because the operator answer is the same: the turn could not converge inside its budget.
+
+**The honest per-turn ceiling is therefore ~45 s** plus the last round's overshoot, not
+`4 × 20 s`.
 
 ## 8. The confirmation path (no LLM)
 
@@ -582,8 +663,9 @@ Session state in Redis means a turn costs **zero DB reads before the first tool 
 7. `startsAt` is canonicalized through `Date` so equivalent ISO spellings match.
 8. A rejected tool call is `{ok:false, error}` the model can recover from within the same turn — never
    an HTTP error.
-9. `propose_booking` re-validates against a **fresh** slot computation; a slot taken since the last
-   listing is refused.
+9. `propose_booking` re-validates against a **fresh** slot computation whose window brackets the
+   instant by a day on each side (doctor-tz vs UTC-day divergence); membership is an exact instant
+   match, so the wider window admits nothing new. A slot taken since the last listing is refused.
 
 **Session & ownership**
 
@@ -592,6 +674,9 @@ Session state in Redis means a turn costs **zero DB reads before the first tool 
     conversation.
 12. A malformed session record degrades to "no session" rather than an object with an absent
     grounding set.
+13. Saved history always begins at a `user` item, so a `tool_result` is never orphaned from its
+    `tool_call`; and every grounding array is capped at 400 entries, so a long session cannot grow
+    without bound.
 13. A new proposal **replaces** any earlier one; a turn with no proposal leaves the previous one
     standing.
 14. An offer can be confirmed **once** — it is consumed after the booking commits.

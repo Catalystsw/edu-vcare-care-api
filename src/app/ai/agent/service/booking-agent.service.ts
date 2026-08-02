@@ -9,6 +9,7 @@ import type {LlmUsage} from '../../../../lib/llm-client/types';
 import type {Logger} from '../../../../lib/logger/logger';
 import type {AuditService} from '../../../audit/service/audit.service';
 import {AuditAction, AuditEntityType} from '../../../audit/enums';
+import {toMs} from '../../../../pkg/utils/time';
 import type {Consultation} from '../../../consultations/entity/consultation.entity';
 import type {ConsultationsService} from '../../../consultations/service/consultation.service';
 import {CONSULTATIONS_SERVICE} from '../../../consultations/tokens';
@@ -161,13 +162,22 @@ export class BookingAgentService {
     let proposal: AgentProposal | null = null;
     let toolCalls = 0;
 
+    // ONE wall-clock budget for the whole turn, not just per call. Without it the round cap alone
+    // allows maxModelCalls x timeoutMs plus tool work — over a minute of a patient staring at a
+    // spinner. Each call gets the REMAINING budget, so a slow first round shortens the rest rather
+    // than extending the request.
+    const deadline = Date.now() + TURN_DEADLINE_MS;
+
     for (let round = 0; round < env.bookingAgent.maxModelCalls; round += 1) {
+      const remainingMs = deadline - Date.now();
+      if (remainingMs < MIN_ROUND_BUDGET_MS) throw AgentLoopExhaustedError;
+
       const outcome = await this.llm.createWithTools({
         instructions: BOOKING_AGENT_INSTRUCTIONS,
         items: session.items,
         tools: BOOKING_AGENT_TOOLS,
         maxOutputTokens: env.bookingAgent.maxOutputTokens,
-        timeoutMs: env.bookingAgent.timeoutMs,
+        timeoutMs: Math.min(env.bookingAgent.timeoutMs, remainingMs),
         userHash: hashUser(params.userId),
         ...(params.correlationId ? {correlationId: params.correlationId} : {}),
       });
@@ -204,16 +214,20 @@ export class BookingAgentService {
         if (result.proposal) proposal = result.proposal;
 
         // BOUNDED, because the reserve above assumes it is. An oversize result is replaced rather
-        // than truncated: cutting JSON mid-object hands the model an unparseable fragment.
-        const outputJson = JSON.stringify(result.payload);
-        session.items.push({
-          kind: 'tool_result',
-          callId: call.callId,
-          outputJson:
-            outputJson.length <= MAX_TOOL_RESULT_CHARS
-              ? outputJson
-              : JSON.stringify({ok: false, error: 'That result was too large. Narrow the search.'}),
-        });
+        // than truncated: cutting JSON mid-object hands the model an unparseable fragment. This is
+        // a LAST-RESORT backstop — the per-tool caps (MAX_DOCTORS, MAX_SLOTS_RETURNED) are what
+        // keep results small, and tripping this wastes a whole round, so it is logged loudly.
+        let outputJson = JSON.stringify(result.payload);
+        if (outputJson.length > MAX_TOOL_RESULT_CHARS) {
+          this.logger.warn('Booking agent tool result exceeded the payload cap', {
+            tool: call.name,
+            chars: outputJson.length,
+            capChars: MAX_TOOL_RESULT_CHARS,
+            correlationId: params.correlationId,
+          });
+          outputJson = JSON.stringify({ok: false, error: 'That result was too large. Narrow the search.'});
+        }
+        session.items.push({kind: 'tool_result', callId: call.callId, outputJson});
       }
     }
 
@@ -243,9 +257,6 @@ export class BookingAgentService {
 
     try {
       const result = await this.tools.run(name, args, {
-        // The acting user comes from the VERIFIED JWT and is not among the model's arguments —
-        // no tool takes a subject, so the model cannot even express "act as someone else".
-        userId: params.userId,
         grounding: session.grounding,
         ...(params.correlationId ? {correlationId: params.correlationId} : {}),
       });
@@ -267,7 +278,9 @@ export class BookingAgentService {
     }
   }
 
-  // THE REPLY SCAN (spec §5.4): the prose must not name an absolute time no tool returned.
+  // THE REPLY SCAN (spec §5.4): the prose must not name an absolute instant no tool returned. A
+  // doctor-local `HH:MM` is fine — the slot tool renders those itself, precisely so the model never
+  // has to convert one.
   //
   // NON-FATAL, unlike the ICD-10 layer's fatal code scan — there the ungrounded code WAS the
   // deliverable; here it is the server-authored `proposal`, so a wrong sentence beside a correct
@@ -279,9 +292,9 @@ export class BookingAgentService {
     const reply = sanitizeUntrusted(raw, MAX_REPLY_CHARS);
     if (reply.length === 0) throw AgentOutputInvalidError;
 
-    const quotedInstants = new Set(session.grounding.quotedInstants);
+    const quoted = new Set(session.grounding.quotedInstants);
     for (const token of reply.match(ISO_INSTANT_PATTERN) ?? []) {
-      if (!quotedInstants.has(new Date(token).toISOString())) {
+      if (!quoted.has(new Date(token).toISOString())) {
         this.logger.warn('Booking agent reply named an instant no tool returned', {correlationId});
         return SAFE_FALLBACK_REPLY;
       }
@@ -396,12 +409,22 @@ export class BookingAgentService {
 // model cannot narrate a wall of text into the patient's screen.
 const MAX_REPLY_CHARS = 600;
 
-// ~4 chars per token, matching MAX_TOOL_RESULT_TOKENS below.
-const MAX_TOOL_RESULT_CHARS = 4_000;
+// ~4 chars per token, matching MAX_TOOL_RESULT_TOKENS below. Sized ABOVE what the per-tool caps can
+// actually produce (5 doctors with bios, or 20 slots with local times), so the backstop stays a
+// backstop — set too low it silently swallows a good result and the model burns its rounds retrying.
+const MAX_TOOL_RESULT_CHARS = 6_000;
 
 // Absolute date-times in the reply. Relative phrasing is deliberately out of scope (see the
 // residual gap noted on `groundReply`).
 const ISO_INSTANT_PATTERN = /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z?/g;
+
+// The whole turn's wall-clock ceiling, and the smallest slice worth starting a round with. Sized
+// from MEASURED behaviour, not from a round number: a real search -> slots -> answer turn is three
+// provider calls at roughly 10-20s each, so anything under ~60s fails the normal case rather than
+// bounding the pathological one. This is a backstop for a stuck loop, not a latency target — the
+// round and tool caps are what keep a healthy turn short.
+const TURN_DEADLINE_MS = toMs(90, 's');
+const MIN_ROUND_BUDGET_MS = toMs(2, 's');
 
 const SAFE_FALLBACK_REPLY =
   'I have the details ready below — please check the doctor, time and price before confirming.';
@@ -419,7 +442,7 @@ const SAFE_FALLBACK_REPLY =
 // the third term a bound rather than a hope. Over-reserving is safe: reconcile refunds the
 // difference the moment the turn ends (ADR 0012).
 const FIXED_PROMPT_TOKENS = 1_400;
-const MAX_TOOL_RESULT_TOKENS = 1_000;
+const MAX_TOOL_RESULT_TOKENS = 1_500;
 
 function worstCaseTurnTokens(): number {
   const {maxModelCalls, maxToolCalls, maxOutputTokens} = env.bookingAgent;

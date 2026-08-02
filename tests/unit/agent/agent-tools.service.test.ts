@@ -23,7 +23,7 @@ const emptyGrounding = (): AgentGrounding => ({
   doctorIds: [],
   typeKeys: [],
   slotKeys: [],
-  quotedPrices: [],
+  quotedLocalTimes: [],
   quotedInstants: [],
 });
 
@@ -146,7 +146,6 @@ describe('search_doctors — one batched read, and everything shown is recorded'
 
     expect(ctx.grounding.doctorIds).toEqual([DOCTOR_A]);
     expect(ctx.grounding.typeKeys).toEqual([`${DOCTOR_A}|${TYPE_A}`]);
-    expect(ctx.grounding.quotedPrices).toEqual(expect.arrayContaining([5_000, 6_000]));
   });
 
   it('should cap the page at 5 doctors and pass only validated filters through', async () => {
@@ -294,11 +293,19 @@ describe('find_available_slots — GROUNDING before any query', () => {
       typeId: TYPE_A,
     });
     expect(result).toMatchObject({ok: true});
+    // The DOCTOR-LOCAL wall clock is rendered server-side and handed to the model, so it never has
+    // to convert a UTC instant itself (14:47Z is 15:47 in Europe/London on that date).
     expect((result as {data: {slots: unknown[]}}).data.slots).toEqual([
-      {startsAt: OFFERED, endsAt: '2026-09-10T15:17:00.000Z'},
+      {
+        startsAt: OFFERED,
+        endsAt: '2026-09-10T15:17:00.000Z',
+        localDate: '2026-09-10',
+        localTime: '15:47',
+      },
     ]);
     expect(ctx.grounding.slotKeys).toContain(`${DOCTOR_A}|${TYPE_A}|${OFFERED}`);
     expect(ctx.grounding.quotedInstants).toContain(OFFERED);
+    expect(ctx.grounding.quotedLocalTimes).toContain('15:47');
   });
 
   it('should cap the returned slots and say so, rather than paying prompt tokens for a calendar', async () => {
