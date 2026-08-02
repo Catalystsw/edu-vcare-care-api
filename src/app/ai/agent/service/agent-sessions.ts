@@ -39,7 +39,6 @@ function trimGrounding(g: AgentGrounding): AgentGrounding {
     typeKeys: tail(g.typeKeys),
     slotKeys: tail(g.slotKeys),
     quotedInstants: tail(g.quotedInstants),
-    quotedLocalTimes: tail(g.quotedLocalTimes),
   };
 }
 
@@ -68,7 +67,7 @@ export class AgentSessions {
     return {
       userId,
       items: [],
-      grounding: {doctorIds: [], typeKeys: [], slotKeys: [], quotedInstants: [], quotedLocalTimes: []},
+      grounding: {doctorIds: [], typeKeys: [], slotKeys: [], quotedInstants: []},
       proposal: null,
       createdAtMs: Date.now(),
       turns: 0,
@@ -198,8 +197,7 @@ export class AgentSessions {
         !Array.isArray(g.doctorIds) ||
         !Array.isArray(g.typeKeys) ||
         !Array.isArray(g.slotKeys) ||
-        !Array.isArray(g.quotedInstants) ||
-        !Array.isArray(g.quotedLocalTimes)
+        !Array.isArray(g.quotedInstants)
       ) {
         return null;
       }

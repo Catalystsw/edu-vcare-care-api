@@ -141,7 +141,7 @@ refund was lost to a Redis blip (over-conservative until the 48 h TTL clears —
 |---|---|---|
 | `AI_USER_RPM` | `6` | `429 TooManyRequests` + `Retry-After` (window remainder) |
 | `AI_IP_RPM` | `20` | `429 TooManyRequests` + `Retry-After` |
-| `AI_USER_DAILY_TOKEN_BUDGET` | `20000` (≈16 parses/user/day at ~1,200 tokens) | `429 AiDailyTokenBudgetExceeded` + `Retry-After` to UTC midnight |
+| `AI_USER_DAILY_TOKEN_BUDGET` | `150000` — **raised from 20,000 for the Phase-2d agent**, whose single turn reserves a worst case of 56,800 (§8.2). At ~1,200 tokens a complaint parse, that is ~125 parses/user/day | `429 AiDailyTokenBudgetExceeded` + `Retry-After` to UTC midnight |
 | `AI_GLOBAL_DAILY_TOKEN_BUDGET` | `1000000` (≈830 parses/day platform-wide) | `503 AiGlobalTokenBudgetExceeded` |
 
 These are **first-guess defaults set before real usage existed** and are expected to be tuned once
@@ -387,10 +387,12 @@ This is the operationally important fact and it differs from ICD-10:
 **Consequences on-call must know:**
 
 - An agent turn reserves a **worst-case turn**, not a call:
-  `MAX_MODEL_CALLS × (MAX_OUTPUT_TOKENS + 2000)` = **11,200 tokens** at the defaults. A single user's
-  default 20,000-token daily budget is therefore **one guaranteed turn plus whatever the first turn
-  refunded** — reconcile refunds the difference immediately, and a real turn measured 4,700–6,000
-  tokens, so ~3 turns/day/user is the realistic number.
+  `MAX_MODEL_CALLS × (MAX_OUTPUT_TOKENS + 1400) + MAX_MODEL_CALLS × MAX_TOOL_CALLS × 1000` =
+  **56,800 tokens** at the defaults (output + fixed prompt + the tool results that accumulate and are
+  re-sent). `AI_USER_DAILY_TOKEN_BUDGET` was raised to **150,000** for exactly this reason. A real
+  turn measured 4,700–6,000 tokens and reconcile refunds the difference immediately, so the practical
+  limit is dozens of turns/day/user — but only **2 reservations can be in flight at once** for one
+  patient, which is what a burst of parallel turns will hit first.
 - **Exhausting the AI budget takes complaint parsing down too**, and vice versa. If you raise
   `AI_USER_DAILY_TOKEN_BUDGET` for the agent you are raising it for both. Splitting the counters is
   the first lever if that becomes a problem (ADR 0015).
@@ -404,15 +406,16 @@ Agent-specific env (deploy-time, §8.1 restart rules apply):
 | Env | Default | Effect |
 |---|---|---|
 | `BOOKING_AGENT_MAX_MODEL_CALLS` | `4` | rounds per turn; **directly multiplies the reservation** |
-| `BOOKING_AGENT_MAX_TOOL_CALLS` | `8` | tool executions per turn; must be ≥ model calls |
-| `BOOKING_AGENT_TIMEOUT_MS` | `20000` | **per model call** — a turn's worst case is this × model calls |
+| `BOOKING_AGENT_MAX_TOOL_CALLS` | `8` | tool executions per turn; must be ≥ model calls; **also multiplies the reservation** |
+| _(code constant)_ `TURN_DEADLINE_MS` | `90 s` | the whole-turn wall-clock ceiling — not an env var |
+| `BOOKING_AGENT_TIMEOUT_MS` | `20000` | **per model call**, further clamped by the remaining turn budget |
 | `BOOKING_AGENT_MAX_OUTPUT_TOKENS` | `800` | per model call; also multiplies the reservation |
 
 ### 8.3 Redis keys
 
 | Key | Holds | TTL |
 |---|---|---|
-| `agent:sess:<sessionId>` | the conversation: trimmed history (24 items), the grounding set, the live offer | 30 min, refreshed per turn |
+| `agent:sess:<sessionId>` | the conversation: history trimmed to 24 items **on a whole-turn boundary**, the grounding set (each array capped at 400 entries), the live offer | 30 min, refreshed per turn |
 | `agent:prop:<proposalId>` | `{userId, proposal}` — the offer alone, for the confirm path | 10 min |
 | `agent:rpm:*` / `agent:confirm:rpm:*` | admission counters | 60 s |
 | `ai:tok:*`, `ai:breaker:state` | the **shared** AI budget + breaker (§6.2) | as §6.2 |
@@ -430,10 +433,10 @@ unavailable one. Check `/api/health` if you see a burst of them.
 |---|---|---|
 | `503 BookingAgentDisabled` | kill switch off (the default) | intended unless someone expected it on; check `BOOKING_AGENT_ENABLED` (§8.1) |
 | `503 BookingAgentUnavailable`, all callers | provider down/timeout, a deterministic provider `4xx` (bad key / unknown model / rejected tool schema), or the **shared** breaker open | check `ai:breaker:state`. If `/ai/complaint-parses` is also failing, it is the shared breaker or the provider, not this module. A `4xx` is a **config** problem |
-| **`502 BookingAgentLoopExhausted` rising** | the model is not converging: it hit `MAX_MODEL_CALLS` rounds or `MAX_TOOL_CALLS` tool calls without answering | **This is a prompt/cap problem, not a provider incident — that is why it has its own code.** Check the turn log lines for `toolsUsed`: a repeated single tool name means the model is retrying a rejected call (usually a grounding rejection — it is asking for a doctor or slot it was never shown), and the fix is prompt/tool-description work or a bumped `BOOKING_AGENT_MAX_TOOL_CALLS`, not a bigger budget. Raising the caps raises the per-turn **reservation** proportionally (§8.2) |
+| **`502 BookingAgentLoopExhausted` rising** | the model is not converging: it hit `MAX_MODEL_CALLS` rounds, `MAX_TOOL_CALLS` tool calls, **or the 90-second turn deadline** without answering | **This is a prompt/cap problem, not a provider incident — that is why it has its own code.** Check the turn log lines for `toolsUsed`: a repeated single tool name means the model is retrying a rejected call (usually a grounding rejection — it is asking for a doctor or slot it was never shown), and the fix is prompt/tool-description work or a bumped `BOOKING_AGENT_MAX_TOOL_CALLS`, not a bigger budget. Raising the caps raises the per-turn **reservation** proportionally (§8.2) |
 | `502 BookingAgentOutputInvalid` | truncated turn (`MAX_OUTPUT_TOKENS` too low), or a healthy provider returning neither a tool call nor usable text | raise `BOOKING_AGENT_MAX_OUTPUT_TOKENS` (remember it multiplies the reservation); check `promptVersion` on the failing turns |
 | `422 BookingAgentRefused` | the model declined or the provider content-filtered | an outcome, not an error to fix. The refusal text is discarded by design |
-| `404 BookingAgentSessionNotFound` in bursts | Redis unreachable (fail-closed), **not** a client bug | check `GET /api/health` and Redis (§8.3) |
+| `404 BookingAgentSessionNotFound` in bursts | Redis unreachable on a session read/write (fail-closed), **not** a client bug | check `GET /api/health` and Redis (§8.3). A failed *proposal* write is `503 BookingAgentUnavailable`, not this |
 | `404 BookingAgentProposalNotFound` | the 10-minute offer TTL expired, the offer was already confirmed, or the patient got a newer offer | expected; the client should ask the assistant again |
 | `409 BookingAgentProposalStale` / `409 SlotUnavailable` on confirm | the start time passed, or someone else took the slot between proposal and confirmation | expected. `SlotUnavailable` is the exclusion constraint doing its job — see §4 |
 | `429 AiDailyTokenBudgetExceeded` on the agent | the caller's **shared** AI quota, ~3 turns/day at the defaults | §8.2 before raising anything — it is complaint parsing's quota too |

@@ -153,15 +153,14 @@ export class AgentToolsService {
     // Cap what goes back: every slot is prompt tokens on every later call in the turn.
     const slots = result.slots.slice(0, MAX_SLOTS_RETURNED).map((slot) => {
       const startsAt = slot.startsAt.toISOString();
-      // The DOCTOR-LOCAL wall clock is rendered HERE, not by the model. The prompt tells it to quote
-      // local times, and a model that converted a UTC instant itself would be stating a time no tool
-      // returned — the one thing the whole design forbids, and the prose scan would reject it.
+      // The DOCTOR-LOCAL wall clock is rendered HERE, not by the model. A model that converted a
+      // UTC instant itself would be stating a time no tool returned — the one thing the design
+      // forbids, and the prose scan would then reject its otherwise-correct reply.
       const local = toWallClockParts(slot.startsAt, result.doctorTimezone);
       // GROUNDING: only an OFFERED slot can later be proposed — this is what stops the model
       // rounding "14:47" to "15:00" and booking a time that was never free.
       ctx.grounding.slotKeys.push(`${doctorId}|${typeId}|${startsAt}`);
       ctx.grounding.quotedInstants.push(startsAt);
-      ctx.grounding.quotedLocalTimes.push(local.time);
       return {startsAt, endsAt: slot.endsAt.toISOString(), localDate: local.date, localTime: local.time};
     });
 

@@ -5,7 +5,7 @@ service: care-service
 module: ai
 status: approved
 diataxis: reference
-last_verified: 2026-07-31
+last_verified: 2026-08-02
 tags: [module, ai, llm, openai, phase-2a, complaint-parsing, spend-guard, prompt-injection, security, spec]
 related:
   - brainstorm
@@ -28,7 +28,7 @@ related:
 raised by v1.0 are decided and folded into the body: the route is the plural-noun
 `POST /api/ai/complaint-parses` (§3, no colon, no escape), `app.set('trust proxy', 1)` is adopted
 (§7.1.1), the red-flag backstop is **implemented escalate-only** (§12.3), the model is the pinned
-`gpt-5.4-mini-2026-03-17` (§14.1), the token budgets are `20000`/`1000000` (§14.3), and idempotency
+`gpt-5.4-mini-2026-03-17` (§14.1), the token budgets are `150000`/`1000000` (§14.3), and idempotency
 stays **non-strict** (§3.5). One genuinely-open item remains and is a **clinical/content** task, not a
 build blocker: the red-flag phrase list is **not clinically validated** and its **Arabic set is owed**
 — see [§20 Open questions](#20-open-questions).
@@ -1181,7 +1181,7 @@ Added to the existing `zod` schema (CLAUDE.md §8: `zod` for env only; **no defa
   AI_ENABLED: z.enum(['true', 'false']).default('false').transform((v) => v === 'true'),
   AI_USER_RPM: z.coerce.number().int().positive().default(6),
   AI_IP_RPM: z.coerce.number().int().positive().default(20),
-  AI_USER_DAILY_TOKEN_BUDGET: z.coerce.number().int().positive().default(20_000),      // §14.3
+  AI_USER_DAILY_TOKEN_BUDGET: z.coerce.number().int().positive().default(150_000),     // §14.3
   AI_GLOBAL_DAILY_TOKEN_BUDGET: z.coerce.number().int().positive().default(1_000_000), // §14.3
   AI_RETENTION_DAYS: z.coerce.number().int().positive().max(365).default(30),
 ```
@@ -1214,8 +1214,11 @@ estimation off", which is the safe default.
 
 ### 14.3 Budget defaults (decided)
 
-`AI_USER_DAILY_TOKEN_BUDGET=20000` and `AI_GLOBAL_DAILY_TOKEN_BUDGET=1000000`. At roughly ~1,200 tokens
-per parse that is about **16 parses per user per day** and **~830 platform-wide per day**. Both are
+`AI_USER_DAILY_TOKEN_BUDGET=150000` and `AI_GLOBAL_DAILY_TOKEN_BUDGET=1000000`. At roughly ~1,200 tokens
+per parse that is about **125 parses per user per day** and **~830 platform-wide per day**. The
+per-user figure was `20000` (~16 parses) until **Phase 2d**: the booking agent shares this counter and
+reserves a worst-case *turn* of 56,800 tokens, which no longer fitted
+([booking-agent/spec.md](../booking-agent/spec.md) §7.3–§7.4). Both are
 env-tunable at deploy time and are **recorded in the runbook for tuning once real usage exists** (§15.3),
 together with who may raise them and the `AiSpendCapReached` alert that says when to look.
 
@@ -1476,7 +1479,7 @@ no parameter, no escaping involved) · with `AI_ENABLED=false` ⇒ `503 AiDisabl
 
 New `## AI (Phase-2a)` block under §4 (contents in §15.3), which additionally records **the pinned model**
 (`gpt-5.4-mini-2026-03-17`, §14.1) with its switch date and the `gpt-5.5` upgrade path, **the budget
-values** (`20000` / `1000000`) with who may raise them (§14.3), and the note that the price envs are
+values** (`150000` / `1000000`) with who may raise them (§14.3), and the note that the price envs are
 **unverified placeholders** feeding only a log field (§14.2). Plus two `§3 Alerts → actions` rows:
 `AiSpendCapReached` (global token cap hit — expected throttle; raise the cap only deliberately) and
 `AiRedFlagRaised` (an emergency-level parse — **no automatic human page exists yet**, §12.4; note that
@@ -1609,7 +1612,7 @@ not block the build — the code path ships, its coverage does not.
 | `app.set('trust proxy', …)` | **Enabled (`1`)** — a called-out Phase-1 touch that also converts the existing public-search limiter from one shared ALB bucket to genuine per-client buckets (a latent bug fixed, not a regression); existing limiter tests re-checked in the same commit | §7.1.1, build step 0.7 |
 | Red-flag keyword backstop | **Implemented, escalate-only** — phrase-level, English-only v1, composes after the rule-14 coherence step, audited as `ai.red_flag_escalated`. The "fail safe to emergency on validation failure" variant was **rejected**: invalid output stays a `502` | §12.3, §12.4, tests 23a–23f |
 | `OPENAI_MODEL` default | **`gpt-5.4-mini-2026-03-17`** — mini tier for a cheap extraction task, **pinned dated snapshot** so a regression stays attributable under a versioned prompt; `gpt-5.5` is the documented upgrade path; the account's `gpt-5.6-*` (`luna`/`sol`/`terra`) variants were **not** chosen (no mini tier, unpinned names) | §14.1 |
-| Budget defaults | **`AI_USER_DAILY_TOKEN_BUDGET=20000`, `AI_GLOBAL_DAILY_TOKEN_BUDGET=1000000`** — env-tunable, recorded in the runbook for tuning once real usage exists. The price envs are **unverified placeholders** feeding only the estimated-cost log line, never enforcement | §14.2, §14.3, §15.3 |
+| Budget defaults | **`AI_USER_DAILY_TOKEN_BUDGET=150000` (raised from 20,000 in Phase 2d — the booking agent shares this counter and reserves a worst-case turn of 56,800), `AI_GLOBAL_DAILY_TOKEN_BUDGET=1000000`** — env-tunable, recorded in the runbook for tuning once real usage exists. The price envs are **unverified placeholders** feeding only the estimated-cost log line, never enforcement | §14.2, §14.3, §15.3 |
 | Idempotency strictness | **Non-strict** — the `Idempotency-Key` header is honored when supplied, not required; `strict: true` stays reserved for booking/reschedule/cancel | §3.5 |
 
 Retained from v1.0 and unchanged by review: the **reservation lives in the service, not middleware**

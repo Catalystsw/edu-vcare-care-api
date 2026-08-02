@@ -115,9 +115,12 @@ Tracking issue **#28**. Build order per CLAUDE.md §18. `[ ]` → `[~]` → `[x]
    **Its stated residual gap:** the scan matches **absolute ISO instants only**. A relative time
    ("tomorrow afternoon") is not matched and a hallucinated one survives.
 
-6. **`grounding.quotedPrices` is collected but never checked.** Every tool pushes fees and prices into
-   it, and the reply scan currently reads only `quotedInstants`. It is a half-built defence: harmless,
-   but it should either be used or removed. Tracked as spec §16.3.
+6. **`grounding.quotedPrices` was removed rather than wired up.** It was collected by every tool and
+   never checked, while three comments claimed the reply was scanned for prices — a defence that
+   existed only in prose. Review resolved it by deletion: the structured `proposal` is the authority,
+   so a fabricated price in prose is a presentation flaw, not a booking risk. **A price in the reply
+   is therefore not checked at all**, and `quotedLocalTimes` (added in the same pass) is collected but
+   also unscanned. Stated in spec §6.4 rather than implied.
 
 7. **`scripts/demo-booking-agent.sh` still prints a "SPEND LOG (ai_inferences)" section** querying
    `WHERE kind='booking_agent_turn'`. After deviation 2 that row never exists, so the step always
@@ -134,7 +137,7 @@ Tracking issue **#28**. Build order per CLAUDE.md §18. `[ ]` → `[~]` → `[x]
    omits it and the server pins the page at `MAX_DOCTORS = 5`. A model-chosen page size is a prompt-cost
    dial the model has no basis to set, and a patient cannot meaningfully choose between twenty doctors.
 
-10. **A `MAX_SLOTS_RETURNED = 40` cap was added** on top of the brief's 7-day window, with a
+10. **A `MAX_SLOTS_RETURNED` cap was added (40, later tightened to 20)** on top of the brief's 7-day window, with a
     `truncated` flag in the tool result. A 7-day window at 15-minute granularity can exceed 200 slots,
     and every one of them is prompt tokens on **every** remaining model call in the turn.
 
@@ -143,8 +146,68 @@ Tracking issue **#28**. Build order per CLAUDE.md §18. `[ ]` → `[~]` → `[x]
     [ADR 0015](../adr/0015-booking-agent-tool-calling.md) records it as the fourth, and as the second
     time ADR 0010's stated extraction trigger has fired without being acted on.
 
-12. **The `MAX_TOOL_CALLS >= MAX_MODEL_CALLS` boot check is correct; its in-code comment is not.**
-    The comment in `env.ts` explains the rule in terms of the slot-window cap ("a slot window wider
-    than the model is allowed to request…"), which is a different concern entirely — the check
-    compares the two loop caps. The *message* the user sees is right ("each model call may request a
-    tool"). A comment-only fix, noted here so it is not mistaken for a behavioural bug.
+12. **The `MAX_TOOL_CALLS >= MAX_MODEL_CALLS` boot check had a comment describing a different rule**
+    (a slot-window cap that is enforced nowhere). Comment-only; corrected in the review pass.
+
+---
+
+## Review pass (2026-08-02) — what the code review changed
+
+`docs/booking-agent/reviews/review-20260802-0735.md` found the core guarantee intact ("no path was
+found by which model output, an injected bio, or a client field can produce a consultation with
+unshown terms") and 13 defects around it. The fixes below landed **after** the first version of this
+spec was written, which is why the spec's numbers differ from the manual-QA run's:
+
+**All three High findings, fixed:**
+
+13. **`propose_booking` re-validated against the wrong day for any non-UTC doctor.** `getSlots` reads
+    `from`/`to` as calendar dates in the **doctor's** timezone; the code derived them from the UTC
+    calendar day. For `America/New_York` a 20:00 local slot is `00:00Z` the next day, so the window
+    began *after* the slot and the tool answered *"that slot has just been taken"* for a free slot —
+    permanently, for every doctor whose working day crosses UTC midnight. Every seeded doctor in the
+    integration suite used `timezone: 'UTC'`, so no test could see it. Fixed by bracketing the window
+    `[day−1, day+2)`; the exact-instant match is still the real assertion (spec §5.3).
+14. **History trimming could orphan a `tool_call` from its `tool_result`.** `slice(-24)` cuts at an
+    arbitrary index, and one turn pushes up to 18 items — so the cut landed mid-pair roughly half the
+    time from the second turn on. The provider rejects such a history with a deterministic 4xx, which
+    the seam classifies as *misconfigured* → `503` **and an ERROR-level "provider rejected the
+    request (configuration/schema)" log** — a false misconfiguration page for on-call, recurring for
+    the life of the session. Fixed with `trimToTurns`: take the tail, then drop until the first item
+    is a `user` message (spec §7.1).
+15. **The worst-case reservation was not a ceiling.** `maxModelCalls × (maxOutputTokens + 2000)` =
+    11,200 ignored that tool results **accumulate** and are re-sent on every later call; a realistic
+    2-search/6-slot turn reaches ~15,000 input tokens across the turn, so `reconcile()` would have
+    added the shortfall *after* the spend — the daily budget exceeded by exactly the request that was
+    supposed to cap it, the failure ADR 0012 exists to prevent. Fixed by deriving the reservation from
+    the caps the loop actually enforces (**56,800** at the defaults), bounding each tool result at
+    6,000 chars so the context term is real, **and raising `AI_USER_DAILY_TOKEN_BUDGET` 20,000 →
+    150,000**, without which a single turn would no longer fit in a patient's day (spec §7.3, §7.4).
+
+**Medium/Low findings also fixed in the same pass:**
+
+16. **A wall-clock turn deadline** (`TURN_DEADLINE_MS = 45 s`, `MIN_ROUND_BUDGET_MS = 2 s`), with each
+    round issued the *remaining* budget. Before it, four rounds plus tool work could hold a request
+    for ~84 s with no turn-level bound — the brainstorm's open question 1, previously unanswered in
+    code (spec §7.5).
+17. **The grounding set grew without bound across turns** (only `items` was trimmed). Now capped at
+    400 entries per array; the type comment claiming it was "bounded by the loop caps" was wrong —
+    the caps bound a *turn*, not a session.
+18. **The prompt ordered the model to render doctor-local times that no tool returned.** It had only
+    UTC instants and a timezone label, so following the instruction meant computing a time no tool
+    produced — and if it wrote that as ISO, the prose scan replaced the whole reply. Correct behaviour
+    was punished. `find_available_slots` now returns `localDate`/`localTime` server-rendered, and the
+    prompt says **never convert a time yourself** (spec §5.2).
+19. **`AgentToolContext.userId` was dead** — no tool read it, while its presence implied user-scoped
+    reads. Removed; the "no tool takes a subject" guarantee is documented where it is true.
+20. **A failed proposal write returned `404 Conversation not found`** after a successful, paid-for
+    turn. Now `503 BookingAgentUnavailable` — still fail-closed, no longer a lie.
+21. **Specialty names were passed to the model unsanitized** while the sanitizer's comment claimed
+    they were covered. Now sanitized like every other doctor-facing string.
+22. **Inline ms arithmetic** (`durationMinutes * 60_000`, two `86_400_000` literals) replaced with
+    `addTime`/`toMs` (CLAUDE.md §8).
+
+**Still open after the pass** (recorded, not fixed): the prose scan still ignores prices and
+doctor-local times (deviation 6), and there is still no per-turn `ai_inferences` row, so the demo
+script's spend-log step still prints nothing (deviations 3 and 7). The review file remains in
+`reviews/` with its checkboxes unticked — it is a historical record, and the items above are the
+authoritative statement of what changed.

@@ -15,6 +15,12 @@ related: [spec, tasks, ../adr/0015-booking-agent-tool-calling]
 What was actually run, on **2026-08-02**, against a real stack — Postgres (`pgvector/pgvector:pg16`),
 Redis 7, and the **real OpenAI API** — via `scripts/demo-booking-agent.sh`.
 
+> **This run predates the review-fix pass of the same day.** The flow, the audit rows and the token
+> counts below are exactly what happened; the code has since gained a 90-second turn deadline, a
+> bracketed slot re-check window, whole-turn history trimming, a bounded tool result and a larger
+> (56,800-token) worst-case reservation — see [tasks.md](./tasks.md) "Review pass". None of those
+> changes the outcome recorded here, and none of them has been re-verified by hand.
+
 > **Scope, stated up front: this was ONE happy-path run.** Two turns and one confirmation. The
 > guards, RBAC denials, session-ownership 404s, idempotency replays and prompt-injection defences
 > were **not** exercised by curl here — they are covered by the **28 integration cases** in
@@ -143,4 +149,7 @@ Everything below is covered by the automated suites, **not** by this run:
   observed.
 - **Loop exhaustion** — unit tests only; the real model never needed more than two rounds here.
 - **Per-turn latency under load** — not measured. The two turns in this run were interactive-fast but
-  were not timed.
+  were not timed, and the 90-second turn deadline added afterwards has never been hit in a real run.
+- **A non-UTC doctor's slot across UTC midnight** — the tz bug the review found (spec §5.3) was fixed
+  after this run; the demo's doctor is `Africa/Cairo` and its slots do not straddle UTC midnight, so
+  the run neither triggered nor cleared it.

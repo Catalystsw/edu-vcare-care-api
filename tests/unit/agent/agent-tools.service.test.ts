@@ -23,7 +23,6 @@ const emptyGrounding = (): AgentGrounding => ({
   doctorIds: [],
   typeKeys: [],
   slotKeys: [],
-  quotedLocalTimes: [],
   quotedInstants: [],
 });
 
@@ -305,7 +304,6 @@ describe('find_available_slots — GROUNDING before any query', () => {
     ]);
     expect(ctx.grounding.slotKeys).toContain(`${DOCTOR_A}|${TYPE_A}|${OFFERED}`);
     expect(ctx.grounding.quotedInstants).toContain(OFFERED);
-    expect(ctx.grounding.quotedLocalTimes).toContain('15:47');
   });
 
   it('should cap the returned slots and say so, rather than paying prompt tokens for a calendar', async () => {

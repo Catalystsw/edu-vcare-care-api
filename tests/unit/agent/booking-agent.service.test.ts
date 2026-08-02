@@ -645,7 +645,6 @@ describe('BookingAgentService.turn — session ownership is 404, never 403', () 
             doctorIds: [DOCTOR_ID],
             typeKeys: [`${DOCTOR_ID}|${TYPE_ID}`],
             slotKeys: [`${DOCTOR_ID}|${TYPE_ID}|${SLOT_INSTANT}`],
-            quotedLocalTimes: [],
             quotedInstants: [SLOT_INSTANT],
           },
           turns: 2,

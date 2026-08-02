@@ -1474,10 +1474,12 @@ paths:
         recovers within the same turn.
 
 
-        The loop is capped on BOTH axes (`BOOKING_AGENT_MAX_MODEL_CALLS`,
-        `BOOKING_AGENT_MAX_TOOL_CALLS`); exhausting either is `502 BookingAgentLoopExhausted`. Spend
-        is reserved for a WORST-CASE TURN before the loop and reconciled in `finally` (ADR 0012),
-        against the SHARED `ai` daily token budget. No `Idempotency-Key`: no domain row is written,
+        The loop is capped on THREE axes — model calls (`BOOKING_AGENT_MAX_MODEL_CALLS`), tool calls
+        (`BOOKING_AGENT_MAX_TOOL_CALLS`) and a 90-second whole-turn wall-clock deadline, each round
+        being issued the remaining budget. Exhausting any of them is `502 BookingAgentLoopExhausted`.
+        Spend is reserved for a WORST-CASE TURN before the loop (output + fixed prompt + the tool
+        results that accumulate and are re-sent) and reconciled in `finally` (ADR 0012), against the
+        SHARED `ai` daily token budget. No `Idempotency-Key`: no domain row is written,
         and replaying a cached turn would hide a new message from the conversation. The patient's
         message is never persisted or logged.
       operationId: sendBookingAgentMessage
@@ -1544,8 +1546,9 @@ paths:
         '503':
           description: >
             `BookingAgentDisabled` (kill switch — zero I/O) · `BookingAgentUnavailable` (provider
-            down/timeout/rate-limited/misconfigured, or the circuit breaker open — ONE code
-            deliberately, so provider internals do not leak) · `RateLimiterUnavailable` and
+            down/timeout/rate-limited/misconfigured, the circuit breaker open, or a failed offer
+            write after an already-paid-for turn — ONE code deliberately, so provider internals do
+            not leak) · `RateLimiterUnavailable` and
             `AiSpendGuardUnavailable` (Redis unreachable — both **fail closed**) ·
             `AiGlobalTokenBudgetExceeded` (the platform-wide daily AI cap).
           content:

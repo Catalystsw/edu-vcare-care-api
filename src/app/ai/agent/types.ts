@@ -30,10 +30,9 @@ export interface AgentGrounding {
   // Slot starts actually OFFERED, as `<doctorId>|<typeId>|<ISO instant>`. A time the model rounded,
   // guessed, or read off a bio is not in here.
   slotKeys: string[];
-  // Times the tools actually emitted — the ISO instant and the doctor-local `HH:MM` — checked
-  // against the reply prose. Trimmed on save, since the loop caps bound a TURN, not a session.
+  // ISO instants the tools emitted, checked against the reply prose. Trimmed on save, since the
+  // loop caps bound a TURN, not a session.
   quotedInstants: string[];
-  quotedLocalTimes: string[];
 }
 
 // A server-validated offer, held in the session AND under its own Redis key so confirm never loads

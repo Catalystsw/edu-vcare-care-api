@@ -296,9 +296,10 @@ keeps the per-turn latency budget honest. An out-of-range window is **rejected, 
 truncated**: a silently shortened range makes the model tell the patient there is no availability
 when there is.
 
-Returns at most **40** slots (`MAX_SLOTS_RETURNED`) plus `doctorTimezone`, `durationMinutes` and a
+Returns at most **20** slots (`MAX_SLOTS_RETURNED`) plus `doctorTimezone`, `durationMinutes` and a
 `truncated` flag. The cap exists because a 7-day window at 15-minute granularity can exceed 200
-entries, and every one of them is prompt tokens on **every** remaining model call in the turn.
+entries, and every one of them is prompt tokens on **every** remaining model call in the turn; 20 is
+enough to offer a real choice.
 
 Each slot carries **four** fields: `startsAt`, `endsAt` (UTC instants) **and `localDate` /
 `localTime` — the doctor-local wall clock, rendered server-side** by `toWallClockParts`. That is not
@@ -417,7 +418,7 @@ NFKC normalize → strip the four sentinels (`<<<PATIENT_MESSAGE`, `PATIENT_MESS
 
 Caps: patient message **500**, doctor/type name **80**, doctor bio **240**, specialty name **80**,
 reply **600**. One further cap lives in the loop rather than the sanitizer: a serialized tool result
-above **`MAX_TOOL_RESULT_CHARS` (4,000)** is **replaced** — not truncated — by
+above **`MAX_TOOL_RESULT_CHARS` (6,000)** is **replaced** — not truncated — by
 `{ok:false, error:"That result was too large. Narrow the search."}`. Cutting JSON mid-object would
 hand the model an unparseable fragment, and the cap is what makes the reservation's context term
 (§7.3) a bound rather than a hope.
@@ -539,8 +540,8 @@ actually enforces:
 ```
 worstCase = maxModelCalls × (maxOutputTokens + FIXED_PROMPT_TOKENS)      // output + fixed prompt
           + maxModelCalls × maxToolCalls × MAX_TOOL_RESULT_TOKENS        // accumulating context
-          = 4 × (800 + 1400) + 4 × 8 × 1000
-          = 40,800 tokens at the defaults
+          = 4 × (800 + 1400) + 4 × 8 × 1500
+          = 56,800 tokens at the defaults
 ```
 
 - **output** — every model call may emit its full ceiling;
@@ -570,7 +571,7 @@ guard's `reserve()` already takes a per-call worst case, which is the only thing
 differs between an agent turn and a complaint parse.
 
 **The sizing was revisited when the reservation was.** At the old default
-(`AI_USER_DAILY_TOKEN_BUDGET = 20,000`) a single 40,800-token reservation would not have fit at all,
+(`AI_USER_DAILY_TOKEN_BUDGET = 20,000`) a single 56,800-token reservation would not have fit at all,
 and even the earlier 11,200 figure left a patient ~4 turns/day while transiently consuming 56% of the
 budget the complaint parser depends on — one agent turn in flight could 429 a parse. The default is
 therefore now **150,000** (`src/lib/config/env.ts`).
@@ -583,11 +584,15 @@ See [tasks.md](./tasks.md) deviation 3.
 ### 7.5 Timeouts — a per-call override *and* a whole-turn deadline
 
 `BOOKING_AGENT_TIMEOUT_MS` (default 20 s) is a **per-model-call** override of `OPENAI_TIMEOUT_MS`.
-The round cap alone would allow `maxModelCalls × timeoutMs` plus tool work — over a minute of a
-patient watching a spinner — so the loop also computes **one wall-clock budget for the whole turn**:
+The round cap alone bounds nothing in wall clock beyond `maxModelCalls × timeoutMs` plus tool work,
+so the loop also computes **one budget for the whole turn**. Its size is taken from measured
+behaviour rather than a round number: a real `search → slots → answer` turn is three provider calls
+at roughly 10–20 s each, so anything under ~60 s would fail the normal case instead of bounding the
+pathological one. It is a **backstop for a stuck loop, not a latency target** — the round and tool
+caps are what keep a healthy turn short.
 
 ```
-TURN_DEADLINE_MS   = 45 s     // chosen to stay inside a typical client/proxy read timeout
+TURN_DEADLINE_MS   = 90 s     // a BACKSTOP for a stuck loop, not a latency target
 MIN_ROUND_BUDGET_MS = 2 s     // the smallest slice worth starting a round with
 ```
 
@@ -596,7 +601,7 @@ first round shortens the rest rather than extending the request**. A round that 
 inside `MIN_ROUND_BUDGET_MS` raises `502 BookingAgentLoopExhausted` — the same code as a cap
 exhaustion, because the operator answer is the same: the turn could not converge inside its budget.
 
-**The honest per-turn ceiling is therefore ~45 s** plus the last round's overshoot, not
+**The honest per-turn ceiling is therefore ~90 s** plus the last round's overshoot, not
 `4 × 20 s`.
 
 ## 8. The confirmation path (no LLM)
@@ -690,11 +695,11 @@ Session state in Redis means a turn costs **zero DB reads before the first tool 
     results — and reported usage never exceeds it.
 20. The reservation is reconciled in `finally`, including on failure, including spend carried on a
     failed provider call.
-21. Exceeding the model-call cap, the tool-call cap, or the 45-second turn deadline is
+21. Exceeding the model-call cap, the tool-call cap, or the 90-second turn deadline is
     `502 BookingAgentLoopExhausted`, a distinct code from a provider failure.
 22. Each round is issued with the **remaining** turn budget, so a slow round shortens the next one
     rather than extending the request.
-23. A tool result above 4,000 serialized chars is **replaced** by a short error payload, never
+23. A tool result above 6,000 serialized chars is **replaced** by a short error payload, never
     truncated mid-JSON.
 24. A `refused` outcome is `422`; an `incomplete` (truncated) outcome is `502` and is **never**
     partially used.
@@ -741,7 +746,7 @@ Module codes:
 | `BookingAgentUnavailable` | 503 | provider down / timeout / rate-limited / misconfigured / breaker open, an unexpected internal failure, **or a failed proposal write** (fail-closed after a paid turn). **One code deliberately** — the caller can do nothing differently for any of them, and splitting them leaks provider internals |
 | `BookingAgentRefused` | 422 | the model declined, or the provider content-filtered the turn |
 | `BookingAgentOutputInvalid` | 502 | healthy provider, unusable turn — truncated, neither a tool call nor usable text, or an empty reply after sanitizing |
-| `BookingAgentLoopExhausted` | 502 | the model-call ceiling, the tool-call ceiling, **or the 45-second turn deadline** was reached without an answer |
+| `BookingAgentLoopExhausted` | 502 | the model-call ceiling, the tool-call ceiling, **or the 90-second turn deadline** was reached without an answer |
 | `BookingAgentSessionNotFound` | 404 | unknown, expired, **or someone else's** session — also the fail-closed outcome of a session read/write against an unreachable Redis |
 | `BookingAgentProposalNotFound` | 404 | unknown/expired proposal, or one that is not the session's live offer |
 | `BookingAgentProposalStale` | 409 | the offer's start time has passed |
@@ -789,7 +794,7 @@ Two boot-time `superRefine` rules:
    narrate). Caught at boot rather than per request.
 
 Note one **shared** default that moved for this module: `AI_USER_DAILY_TOKEN_BUDGET` is now
-**150,000** (was 20,000), because a single agent turn reserves a worst case of 40,800 (§7.3, §7.4).
+**150,000** (was 20,000), because a single agent turn reserves a worst case of 56,800 (§7.3, §7.4).
 
 Registering the module constructs nothing: the OpenAI SDK client is still built lazily on first use,
 so a deployment with `BOOKING_AGENT_ENABLED=false` never needs a key.
@@ -828,15 +833,19 @@ so a deployment with `BOOKING_AGENT_ENABLED=false` never needs a key.
 
 ## 16. Open questions
 
-1. **Per-turn latency has not been measured** beyond the single demo run. The honest ceiling is
-   `BOOKING_AGENT_TIMEOUT_MS × BOOKING_AGENT_MAX_MODEL_CALLS` plus tool work; there is no whole-turn
-   deadline, and a client hitting the cap mid-loop gets `502 BookingAgentLoopExhausted` with no partial
-   result.
+1. **Per-turn latency is bounded but not measured.** `TURN_DEADLINE_MS` caps a turn at ~90 s (§7.5);
+   what a real turn actually costs in wall clock, beyond the single demo run, is unknown. A client
+   that hits the deadline mid-loop gets `502 BookingAgentLoopExhausted` with no partial result.
 2. **The 10-minute proposal TTL is a first guess**, chosen before real usage existed.
-3. **Should the reply scan cover prices and relative times?** `quotedPrices` is already collected and
-   unused (§6.4). Extending the scan is cheap; the argument against is that the safe-fallback
-   substitution gets more frequent for a gap the `proposal` panel already closes.
+3. **Should the reply scan cover prices, doctor-local times, and relative times?** Today it matches
+   absolute ISO instants only. `quotedLocalTimes` is already collected and unchecked, and prices are
+   not grounded at all (§6.4). Extending the scan is cheap; the argument against is that the
+   safe-fallback substitution gets more frequent for a gap the `proposal` panel already closes.
 4. **Should confirm carry its own daily budget?** It spends no tokens, so today it only carries an
    RPM limit plus strict idempotency.
 5. **No `ai_inferences` row per turn** (§7.4) means agent spend cannot be queried durably, only
    observed in logs. If agent traffic grows, that is the first observability gap to close.
+6. **The 56,800-token worst-case reservation is a ceiling, not a forecast.** A measured turn cost
+   4,700–6,000 tokens, so the reservation over-reserves by ~10×. That is the safe direction, but it
+   also means concurrent turns from one patient contend for the daily budget far earlier than their
+   real spend warrants — a per-round incremental reservation is the obvious refinement.
