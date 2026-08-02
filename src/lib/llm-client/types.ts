@@ -21,6 +21,90 @@ export interface LlmJsonRequest {
   timeoutMs?: number;
 }
 
+// ── Tool calling (Phase-2d booking agent, docs/booking-agent/spec.md §4) ──────────────────────
+//
+// The SECOND shape this client supports. Structurally different from LlmJsonRequest in one way that
+// matters: a tool-calling turn is a CONVERSATION, so the caller supplies an ordered item list
+// instead of a single `input` string, and the client returns either tool calls to execute or the
+// final text. Everything else — bounded timeout, one bounded retry, accumulated usage, breaker,
+// sanitized errors, `store:false`, `user: sha256(userId)`, no `previous_response_id` — is shared
+// verbatim with `createJson`; there is exactly one retry loop in the client.
+
+// One function the model may call. `parameters` is a JSON Schema; `strict` is always true at the
+// call site, so the provider itself rejects malformed arguments before we ever see them (the
+// server validates them AGAIN — a provider guarantee is not a security boundary).
+export interface LlmToolDefinition {
+  name: string;
+  description: string;
+  parameters: Readonly<Record<string, unknown>>;
+}
+
+// One item of the turn's conversation. `user` and `assistant` carry text; the other two are the
+// tool-calling round trip. Deliberately NOT the SDK's own union — the SDK's types stay inside
+// llm-client.ts so a provider object can never leak across the seam.
+export type LlmConversationItem =
+  | {kind: 'user'; text: string}
+  | {kind: 'assistant'; text: string}
+  // Echoed back verbatim from a previous `tool_calls` outcome. The provider requires the call it
+  // made to precede the output we produced for it.
+  | {kind: 'tool_call'; callId: string; name: string; argumentsJson: string}
+  | {kind: 'tool_result'; callId: string; outputJson: string};
+
+export interface LlmToolRequest {
+  instructions: string;
+  items: readonly LlmConversationItem[];
+  tools: readonly LlmToolDefinition[];
+  maxOutputTokens: number;
+  userHash: string;
+  correlationId?: string;
+  timeoutMs?: number;
+}
+
+// One tool invocation the model asked for. `argumentsJson` is RAW, UNVALIDATED provider text — the
+// caller parses and validates it, and a parse failure is a tool error the model can recover from,
+// never a thrown 500.
+export interface LlmToolCall {
+  callId: string;
+  name: string;
+  argumentsJson: string;
+}
+
+// A tool-calling turn ends in one of four states. `refused`/`incomplete` are identical to the
+// createJson outcomes; the split that matters is `tool_calls` (keep looping) vs `text` (done).
+export type LlmToolOutcome =
+  | {
+      kind: 'tool_calls';
+      calls: LlmToolCall[];
+      usage: LlmUsage;
+      model: string;
+      responseId: string;
+      latencyMs: number;
+    }
+  | {
+      kind: 'text';
+      text: string;
+      usage: LlmUsage;
+      model: string;
+      responseId: string;
+      latencyMs: number;
+    }
+  | {
+      kind: 'refused';
+      reason: 'model_refusal' | 'content_filter';
+      usage: LlmUsage;
+      model: string;
+      responseId: string;
+      latencyMs: number;
+    }
+  | {
+      kind: 'incomplete';
+      reason: string;
+      usage: LlmUsage;
+      model: string;
+      responseId: string;
+      latencyMs: number;
+    };
+
 // Provider-reported token spend. `totalTokens` is the figure the spend guard reconciles on: with
 // prompt caching `inputTokens + outputTokens` diverges from the charged total, so the provider's
 // own `total_tokens` is the honest number (as-built note, docs/ai/tasks.md).

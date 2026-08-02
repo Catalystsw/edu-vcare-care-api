@@ -145,6 +145,27 @@ const schema = z.object({
   ICD10_ASK_USER_RPM: z.coerce.number().int().positive().default(10),
   ICD10_ASK_USER_DAILY_TOKEN_BUDGET: z.coerce.number().int().positive().default(30_000),
   ICD10_ASK_GLOBAL_DAILY_TOKEN_BUDGET: z.coerce.number().int().positive().default(500_000),
+
+  // ── Booking agent (Phase-2d; POST /ai/booking-agent/*) ─────────────────────
+  // A FOURTH kill switch, for the same reason as the other three: it is the only surface that runs
+  // a MULTI-CALL tool loop, so one turn can cost several times an /ask call.
+  //
+  // It deliberately has NO budget or RPM vars of its own — it reuses AI_USER_RPM / AI_IP_RPM and
+  // the AI_*_DAILY_TOKEN_BUDGET counters through the existing spend guard. One patient-facing AI
+  // budget is easier to reason about (and to raise during an incident) than three, and the guard's
+  // reserve() already takes a per-call worst case, which is the only thing that actually differs.
+  BOOKING_AGENT_ENABLED: z
+    .enum(['true', 'false'])
+    .default('false')
+    .transform((v) => v === 'true'),
+  // The loop caps. Bounded on BOTH axes because they fail differently: a model that keeps calling
+  // one tool is caught by MAX_TOOL_CALLS, one that alternates narration and calls by
+  // MAX_MODEL_CALLS. Without both, a confused model burns the daily budget in a single request.
+  BOOKING_AGENT_MAX_MODEL_CALLS: z.coerce.number().int().min(2).max(10).default(4),
+  BOOKING_AGENT_MAX_TOOL_CALLS: z.coerce.number().int().min(1).max(20).default(8),
+  // Per-MODEL-CALL timeout; the whole turn is bounded by this x MAX_MODEL_CALLS in the worst case.
+  BOOKING_AGENT_TIMEOUT_MS: z.coerce.number().int().positive().default(20_000),
+  BOOKING_AGENT_MAX_OUTPUT_TOKENS: z.coerce.number().int().positive().max(4000).default(800),
 }).superRefine((v, ctx) => {
   // The ask surface DELEGATES retrieval to the search service, so enabling it alone produces a
   // clean boot and a 100% failure rate (every request 503s on the search kill switch). Fail at
@@ -169,11 +190,29 @@ const schema = z.object({
   // Required-when-enabled: only the SECRET is conditional (both models have pinned defaults).
   // EITHER AI surface being on requires the key — they share one credential, so a deployment that
   // enables only ICD-10 search must still fail loudly at boot without it.
-  if ((v.AI_ENABLED === true || v.ICD10_SEARCH_ENABLED === true || v.ICD10_ASK_ENABLED === true) && !v.OPENAI_KEY) {
+  if (
+    (v.AI_ENABLED === true ||
+      v.ICD10_SEARCH_ENABLED === true ||
+      v.ICD10_ASK_ENABLED === true ||
+      v.BOOKING_AGENT_ENABLED === true) &&
+    !v.OPENAI_KEY
+  ) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
       path: ['OPENAI_KEY'],
-      message: 'required when AI_ENABLED, ICD10_SEARCH_ENABLED or ICD10_ASK_ENABLED is true',
+      message:
+        'required when AI_ENABLED, ICD10_SEARCH_ENABLED, ICD10_ASK_ENABLED or BOOKING_AGENT_ENABLED is true',
+    });
+  }
+  // The agent's `propose_booking` tool re-validates a slot before it will hand out a proposal, and
+  // it does so through the same computation discovery uses. A slot window wider than the model is
+  // allowed to request would let a proposal be validated against a range the tool can never show —
+  // so the two caps are kept consistent at BOOT rather than discovered per request.
+  if (v.BOOKING_AGENT_MAX_TOOL_CALLS < v.BOOKING_AGENT_MAX_MODEL_CALLS) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['BOOKING_AGENT_MAX_TOOL_CALLS'],
+      message: 'must be >= BOOKING_AGENT_MAX_MODEL_CALLS (each model call may request a tool)',
     });
   }
 });
@@ -266,5 +305,14 @@ export const env = {
     askUserRpm: parsed.ICD10_ASK_USER_RPM,
     askUserDailyTokenBudget: parsed.ICD10_ASK_USER_DAILY_TOKEN_BUDGET,
     askGlobalDailyTokenBudget: parsed.ICD10_ASK_GLOBAL_DAILY_TOKEN_BUDGET,
+  },
+  // Booking-agent guards. Kill switch + loop caps only — rate limits and token budgets are the
+  // `ai` ones above, reused deliberately (see the schema comment).
+  bookingAgent: {
+    enabled: parsed.BOOKING_AGENT_ENABLED,
+    maxModelCalls: parsed.BOOKING_AGENT_MAX_MODEL_CALLS,
+    maxToolCalls: parsed.BOOKING_AGENT_MAX_TOOL_CALLS,
+    timeoutMs: parsed.BOOKING_AGENT_TIMEOUT_MS,
+    maxOutputTokens: parsed.BOOKING_AGENT_MAX_OUTPUT_TOKENS,
   },
 } as const;

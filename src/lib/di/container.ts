@@ -17,6 +17,7 @@ import {registerDoctorsDiscovery} from '../../app/doctors-discovery/register';
 import {registerRecords} from '../../app/records/register';
 import {registerInternal} from '../../app/internal/register';
 import {registerAi} from '../../app/ai/register';
+import {registerBookingAgent} from '../../app/ai/agent/register';
 import {registerIcd10} from '../../app/ai/icd10/register';
 import {EmbeddingsClient} from '../llm-client/embeddings';
 import {PATIENT_TOKENS} from '../../app/patients/tokens';
@@ -118,5 +119,16 @@ registerAi(container);
 // suggestion is advisory and the assigned doctor writes the code (CLAUDE.md §13.14), so no clinical
 // write path acquires a third-party dependency. Registering it constructs nothing.
 registerIcd10(container);
+
+// Phase-2d: ai/agent (the tool-calling booking agent). Registered LAST in the whole graph, because
+// it is the most-connected AI sub-module: it injects DOCTORS_DISCOVERY, SCHEDULES_SERVICE,
+// CONSULTATIONS_SERVICE and TOKENS.AuditService alongside TOKENS.LlmClient, so every one of them
+// must already be bound.
+//
+// The one-way edge is at its most load-bearing here. The agent calls booking; booking never calls
+// the agent. Nothing registered before this line may inject a BOOKING_AGENT_* token, which is what
+// guarantees a patient booking through POST /consultations is completely unaffected by an OpenAI
+// outage. Registering constructs nothing — the SDK client is still built lazily on first use.
+registerBookingAgent(container);
 
 export {container};
