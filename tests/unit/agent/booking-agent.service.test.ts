@@ -222,7 +222,7 @@ describe('BookingAgentService.turn — an open breaker never touches the budget'
     // later call — the third term is what makes this an actual ceiling rather than a typical figure.
     const {maxModelCalls, maxToolCalls, maxOutputTokens} = env.bookingAgent;
     const expected =
-      maxModelCalls * (maxOutputTokens + 1_400) + maxModelCalls * maxToolCalls * 1_000;
+      maxModelCalls * (maxOutputTokens + 1_400) + maxModelCalls * maxToolCalls * 1_500;
     expect(guard.reserve).toHaveBeenCalledWith(USER_ID, expected);
     // A whole TURN, not one call: strictly more than a single call's ceiling.
     expect(expected).toBeGreaterThan(env.bookingAgent.maxOutputTokens);

@@ -329,11 +329,11 @@ describe('find_available_slots — GROUNDING before any query', () => {
     });
 
     const data = (result as {data: {slots: unknown[]; truncated: boolean}}).data;
-    expect(data.slots).toHaveLength(40);
+    expect(data.slots).toHaveLength(20);
     expect(data.truncated).toBe(true);
-    // Only what was actually SHOWN is groundable — 40 new keys on top of the one seeded above.
-    expect(ctx.grounding.slotKeys.filter((k) => k.includes('T08:'))).toHaveLength(40);
-    expect(ctx.grounding.slotKeys).toHaveLength(41);
+    // Only what was actually SHOWN is groundable — 20 new keys on top of the one seeded above.
+    expect(ctx.grounding.slotKeys.filter((k) => k.includes('T08:'))).toHaveLength(20);
+    expect(ctx.grounding.slotKeys).toHaveLength(21);
   });
 });
 

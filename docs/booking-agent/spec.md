@@ -671,46 +671,51 @@ Session state in Redis means a turn costs **zero DB reads before the first tool 
 
 10. A session id belonging to another user is a **404**, never a 403; so are unknown and expired ids.
 11. A Redis failure on a session read or write fails **closed** (404) — never a fresh, ungrounded
-    conversation.
+    conversation. A failed **proposal** write is `503`, not 404.
 12. A malformed session record degrades to "no session" rather than an object with an absent
     grounding set.
 13. Saved history always begins at a `user` item, so a `tool_result` is never orphaned from its
-    `tool_call`; and every grounding array is capped at 400 entries, so a long session cannot grow
+    `tool_call`; every grounding array is capped at 400 entries, so a long session cannot grow
     without bound.
-13. A new proposal **replaces** any earlier one; a turn with no proposal leaves the previous one
+14. A new proposal **replaces** any earlier one; a turn with no proposal leaves the previous one
     standing.
-14. An offer can be confirmed **once** — it is consumed after the booking commits.
-15. A proposal whose `startsAt` has passed is `409 BookingAgentProposalStale`.
+15. An offer can be confirmed **once** — it is consumed after the booking commits.
+16. A proposal whose `startsAt` has passed is `409 BookingAgentProposalStale`.
 
 **Loop & spend**
 
-16. The kill switch short-circuits before any Redis, DB or provider access.
-17. The breaker is checked **before** reserving; an open breaker never touches the budget.
-18. The reservation covers the **worst-case turn** (`maxModelCalls × (maxOutputTokens + 2000)`).
-19. The reservation is reconciled in `finally`, including on failure, including spend carried on a
+17. The kill switch short-circuits before any Redis, DB or provider access.
+18. The breaker is checked **before** reserving; an open breaker never touches the budget.
+19. The reservation is a real **ceiling** for the turn — output + fixed prompt + accumulating tool
+    results — and reported usage never exceeds it.
+20. The reservation is reconciled in `finally`, including on failure, including spend carried on a
     failed provider call.
-20. Exceeding either the model-call cap or the tool-call cap is `502 BookingAgentLoopExhausted`, a
-    distinct code from a provider failure.
-21. A `refused` outcome is `422`; an `incomplete` (truncated) outcome is `502` and is **never**
+21. Exceeding the model-call cap, the tool-call cap, or the 45-second turn deadline is
+    `502 BookingAgentLoopExhausted`, a distinct code from a provider failure.
+22. Each round is issued with the **remaining** turn budget, so a slow round shortens the next one
+    rather than extending the request.
+23. A tool result above 4,000 serialized chars is **replaced** by a short error payload, never
+    truncated mid-JSON.
+24. A `refused` outcome is `422`; an `incomplete` (truncated) outcome is `502` and is **never**
     partially used.
 
 **Prompt injection & privacy**
 
-22. A doctor bio is sentinel-stripped, control-char-stripped, whitespace-collapsed and capped before
-    it reaches the model.
-23. The patient's message is sanitized on the same terms and wrapped in the untrusted channel.
-24. No tool takes a subject; the acting user comes only from the verified JWT.
-25. The reply is bounded and scanned for ISO instants the session never quoted; a miss substitutes a
+25. A doctor bio, display name, type name and specialty name are all sentinel-stripped,
+    control-char-stripped, whitespace-collapsed and capped before they reach the model.
+26. The patient's message is sanitized on the same terms and wrapped in the untrusted channel.
+27. No tool takes a subject; the acting user comes only from the verified JWT.
+28. The reply is bounded and scanned for ISO instants the session never quoted; a miss substitutes a
     fixed safe fallback and logs a warning (non-fatal).
-26. No log line, error message or audit row ever contains the patient's message, a doctor bio, or
+29. No log line, error message or audit row ever contains the patient's message, a doctor bio, or
     model prose. Every error message is a fixed constant — the global error handler prints
     `err.message`, so interpolation would be a text-leak channel (ADR 0011 applies to a chat message
     exactly as to a complaint).
 
 **Access**
 
-27. Both endpoints are **patient-only**; doctors and admins get `403`.
-28. The agent can only surface doctors an unauthenticated patient could already find — eligibility is
+30. Both endpoints are **patient-only**; doctors and admins get `403`.
+31. The agent can only surface doctors an unauthenticated patient could already find — eligibility is
     the discovery service's, unchanged.
 
 ## 11. Audit
@@ -733,11 +738,11 @@ Module codes:
 | Code | HTTP | Meaning |
 |---|---|---|
 | `BookingAgentDisabled` | 503 | `BOOKING_AGENT_ENABLED=false` — checked first, zero I/O |
-| `BookingAgentUnavailable` | 503 | provider down / timeout / rate-limited / misconfigured / breaker open, or an unexpected internal failure. **One code deliberately** — the caller can do nothing differently for any of them, and splitting them leaks provider internals |
+| `BookingAgentUnavailable` | 503 | provider down / timeout / rate-limited / misconfigured / breaker open, an unexpected internal failure, **or a failed proposal write** (fail-closed after a paid turn). **One code deliberately** — the caller can do nothing differently for any of them, and splitting them leaks provider internals |
 | `BookingAgentRefused` | 422 | the model declined, or the provider content-filtered the turn |
 | `BookingAgentOutputInvalid` | 502 | healthy provider, unusable turn — truncated, neither a tool call nor usable text, or an empty reply after sanitizing |
-| `BookingAgentLoopExhausted` | 502 | the model-call or tool-call ceiling was reached without an answer |
-| `BookingAgentSessionNotFound` | 404 | unknown, expired, **or someone else's** session — also the fail-closed Redis outcome |
+| `BookingAgentLoopExhausted` | 502 | the model-call ceiling, the tool-call ceiling, **or the 45-second turn deadline** was reached without an answer |
+| `BookingAgentSessionNotFound` | 404 | unknown, expired, **or someone else's** session — also the fail-closed outcome of a session read/write against an unreachable Redis |
 | `BookingAgentProposalNotFound` | 404 | unknown/expired proposal, or one that is not the session's live offer |
 | `BookingAgentProposalStale` | 409 | the offer's start time has passed |
 | `ValidationError` | 400 | DTO failure (`message` outside 1–500, malformed `sessionId`/`proposalId`), or a message that is empty after sanitizing |
@@ -779,9 +784,12 @@ Two boot-time `superRefine` rules:
 
 1. `OPENAI_KEY` is required when **any** of `AI_ENABLED`, `ICD10_SEARCH_ENABLED`, `ICD10_ASK_ENABLED`
    or `BOOKING_AGENT_ENABLED` is true.
-2. `BOOKING_AGENT_MAX_TOOL_CALLS >= BOOKING_AGENT_MAX_MODEL_CALLS` — each model call may request a
-   tool, so the reverse configuration guarantees a `LoopExhausted` before the round cap is ever
-   reached. Failing at boot beats discovering it per request.
+2. `BOOKING_AGENT_MAX_TOOL_CALLS >= BOOKING_AGENT_MAX_MODEL_CALLS` — every model call may request a
+   tool, so a tool cap below the model cap leaves the last rounds unable to act (a turn that can only
+   narrate). Caught at boot rather than per request.
+
+Note one **shared** default that moved for this module: `AI_USER_DAILY_TOKEN_BUDGET` is now
+**150,000** (was 20,000), because a single agent turn reserves a worst case of 40,800 (§7.3, §7.4).
 
 Registering the module constructs nothing: the OpenAI SDK client is still built lazily on first use,
 so a deployment with `BOOKING_AGENT_ENABLED=false` never needs a key.

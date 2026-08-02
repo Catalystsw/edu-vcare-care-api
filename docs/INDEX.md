@@ -114,7 +114,7 @@ made by a separate endpoint with no LLM in its path. Read the spec before touchi
 | Doc | Read it when you need to… | Lens |
 |---|---|---|
 | [booking-agent/brainstorm.md](./booking-agent/brainstorm.md) | see the options weighed — placement, may-the-model-book, tool set, grounding, injection, session state, guards | explanation |
-| [booking-agent/spec.md](./booking-agent/spec.md) | the as-built contract, middleware order, the `createWithTools` seam, the three tools + their query→index mapping, the grounding set, Redis keys and TTLs, loop caps, audit, 28 business rules, error codes, the 5 env vars | reference |
+| [booking-agent/spec.md](./booking-agent/spec.md) | the as-built contract, middleware order, the `createWithTools` seam, the three tools + their query→index mapping, the grounding set, Redis keys and TTLs, loop caps, audit, 31 business rules, error codes, the 5 env vars | reference |
 | [booking-agent/tasks.md](./booking-agent/tasks.md) | check what is done, and read the **12 as-built deviations** — including the late simplification that removed a migration, a spend guard and 9 env vars | reference |
 | [booking-agent/manual-qa.md](./booking-agent/manual-qa.md) | see the one real end-to-end run against the real provider — token counts per turn, the created consultation, both audit rows, and the Identity-degrade finding | how-to |
 | [adr/0015-booking-agent-tool-calling.md](./adr/0015-booking-agent-tool-calling.md) | understand why `book_consultation` is deliberately **not** a tool, what the grounding set does and does not buy, and the sharpened extraction trigger | explanation |
