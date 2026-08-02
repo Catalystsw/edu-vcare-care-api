@@ -2,7 +2,7 @@
   "name": "vcare-care-api",
   "version": "0.1.0",
   "private": true,
-  "description": "Care Service \u2014 medical marketplace microservice of the Virtual Care Platform",
+  "description": "Care Service — medical marketplace microservice of the Virtual Care Platform",
   "license": "UNLICENSED",
   "scripts": {
     "build": "tsc",
@@ -19,6 +19,7 @@
     "ingest:icd10": "tsx scripts/ingest-icd10.ts"
   },
   "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.30.0",
     "class-transformer": "^0.5.1",
     "class-validator": "^0.14.1",
     "cookie-parser": "^1.4.7",

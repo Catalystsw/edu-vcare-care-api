@@ -24,27 +24,10 @@ export const AgentUnavailableError = new AppError(
   'The booking assistant is temporarily unavailable',
 );
 
-// Redis unreachable at reserve — FAIL CLOSED (ADR 0012). An unmetered agent that can run four
-// provider calls per request is markedly worse than an unavailable one.
-export const AgentSpendGuardUnavailableError = new AppError(
-  'BookingAgentSpendGuardUnavailable',
-  503,
-  'The booking assistant spend guard is unavailable',
-);
-
-// A platform cap, not the caller's fault — 503, not 429.
-export const AgentGlobalTokenBudgetExceededError = new AppError(
-  'BookingAgentGlobalTokenBudgetExceeded',
-  503,
-  'Booking assistant daily capacity reached',
-);
-
-// The caller's own quota — 429, retry tomorrow, with Retry-After to UTC midnight.
-export const AgentDailyTokenBudgetExceededError = new AppError(
-  'BookingAgentDailyTokenBudgetExceeded',
-  429,
-  'Daily booking assistant limit reached',
-);
+// NOTE: there are deliberately NO budget/quota error constants here. The module reuses the `ai`
+// module's spend guard (AI_SPEND_GUARD), so a rejected turn surfaces that guard's own codes —
+// `AiSpendGuardUnavailable`, `AiGlobalTokenBudgetExceeded`, `AiDailyTokenBudgetExceeded`. Defining
+// parallel constants that nothing throws would document a budget separation that does not exist.
 
 // The model declined, or the provider content-filtered the turn.
 export const AgentRefusedError = new AppError(

@@ -261,7 +261,9 @@ export class BookingAgentService {
       // Logged with the CODE only — never a message that could carry row content.
       this.logger.warn('Booking agent tool failed', {
         tool: name.slice(0, 40),
-        code: err instanceof AppError ? err.name : 'unknown',
+        // `err.code` — NOT `err.name`, which is always 'Error' on an AppError instance and
+        // therefore useless for triage. The wire-level code is the field on-call greps for.
+        code: err instanceof AppError ? err.code : 'unknown',
         correlationId: params.correlationId,
       });
       return {payload: {ok: false, error: 'That lookup failed. Try different criteria.'}};
@@ -380,10 +382,17 @@ export class BookingAgentService {
   // rejection, a session 404, booking's own 409) passes through untouched so the caller keeps the
   // specific code.
   private toPublicError(err: unknown, correlationId?: string): Error {
-    if (err instanceof AppError) return err;
+    // ORDER IS LOAD-BEARING: `LlmError extends AppError`, so the provider-seam check MUST come
+    // first. With the branches the other way round every provider failure took the passthrough and
+    // this module's mapping was dead code — clients saw the seam's own vocabulary (`LlmUnavailable`,
+    // `LlmRateLimited`, `LlmMisconfigured`), which is exactly the provider-internals leak errors.ts
+    // exists to prevent. The ICD-10 ask path orders it this way for the same reason.
     if (isLlmError(err)) {
       return err.code === 'LlmOutputInvalid' ? AgentOutputInvalidError : AgentUnavailableError;
     }
+    // Anything already shaped as an AppError — a budget rejection, a session 404, booking's own
+    // 409 — passes through untouched so the caller keeps the specific code.
+    if (err instanceof AppError) return err;
     this.logger.error('Booking agent turn failed unexpectedly', {
       error: err instanceof Error ? err.name : 'unknown',
       correlationId,

@@ -2,7 +2,7 @@
 node_modules/
 dist/
 coverage/
-
+playground
 # env & secrets
 .env
 .env.*
@@ -19,3 +19,6 @@ coverage/
 
 # Working JWTs minted for local manual QA — never commit a credential.
 *TOKEN.txt
+
+# Local demo file containing a working JWT — never commit a credential.
+ICD10-RAG-POSTMAN.txt
