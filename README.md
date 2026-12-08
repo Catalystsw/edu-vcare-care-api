@@ -1,5 +1,11 @@
 # vcare-care-api — Care Service
 
+> [!IMPORTANT]
+> **Educational project — not for production or commercial use.** This repository is teaching and
+> demo material for Catalyst's *AI for Backend* course. It has not been fully audited and comes with
+> no warranty. See [DISCLAIMER.md](./DISCLAIMER.md) and the [license](./LICENSE.md)
+> (PolyForm Noncommercial 1.0.0).
+
 The **Care Service** of the Virtual Care Platform: the medical marketplace
 (doctor profiles, schedules, consultations, medical records, help content). A
 standalone microservice with its own database. It validates Identity's user
