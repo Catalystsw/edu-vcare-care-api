@@ -73,7 +73,7 @@ const schema = z.object({
   AI_USER_RPM: z.coerce.number().int().positive().default(6),
   AI_IP_RPM: z.coerce.number().int().positive().default(20),
   // Shared by complaint parsing AND the booking agent. Sized for the agent, which reserves a whole
-  // worst-case TURN (~41k) up front before reconciling down to the few thousand actually spent — at
+  // worst-case TURN (72,800 at the default caps) up front before reconciling down to the few thousand actually spent — at
   // the old 20k default every agent turn would have been rejected on arrival.
   AI_USER_DAILY_TOKEN_BUDGET: z.coerce.number().int().positive().default(150_000),
   AI_GLOBAL_DAILY_TOKEN_BUDGET: z.coerce.number().int().positive().default(1_000_000),

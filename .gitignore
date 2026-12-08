@@ -2,7 +2,10 @@
 node_modules/
 dist/
 coverage/
-playground
+
+# local scratch experiments — never part of the service
+playground/
+playground.zip
 # env & secrets
 .env
 .env.*

@@ -141,7 +141,7 @@ refund was lost to a Redis blip (over-conservative until the 48 h TTL clears —
 |---|---|---|
 | `AI_USER_RPM` | `6` | `429 TooManyRequests` + `Retry-After` (window remainder) |
 | `AI_IP_RPM` | `20` | `429 TooManyRequests` + `Retry-After` |
-| `AI_USER_DAILY_TOKEN_BUDGET` | `150000` — **raised from 20,000 for the Phase-2d agent**, whose single turn reserves a worst case of 56,800 (§8.2). At ~1,200 tokens a complaint parse, that is ~125 parses/user/day | `429 AiDailyTokenBudgetExceeded` + `Retry-After` to UTC midnight |
+| `AI_USER_DAILY_TOKEN_BUDGET` | `150000` — **raised from 20,000 for the Phase-2d agent**, whose single turn reserves a worst case of 72,800 (§8.2). At ~1,200 tokens a complaint parse, that is ~125 parses/user/day | `429 AiDailyTokenBudgetExceeded` + `Retry-After` to UTC midnight |
 | `AI_GLOBAL_DAILY_TOKEN_BUDGET` | `1000000` (≈830 parses/day platform-wide) | `503 AiGlobalTokenBudgetExceeded` |
 
 These are **first-guess defaults set before real usage existed** and are expected to be tuned once
@@ -387,8 +387,8 @@ This is the operationally important fact and it differs from ICD-10:
 **Consequences on-call must know:**
 
 - An agent turn reserves a **worst-case turn**, not a call:
-  `MAX_MODEL_CALLS × (MAX_OUTPUT_TOKENS + 1400) + MAX_MODEL_CALLS × MAX_TOOL_CALLS × 1000` =
-  **56,800 tokens** at the defaults (output + fixed prompt + the tool results that accumulate and are
+  `MAX_MODEL_CALLS × (MAX_OUTPUT_TOKENS + 1400) + MAX_MODEL_CALLS × MAX_TOOL_CALLS × 2000` =
+  **72,800 tokens** at the defaults (output + fixed prompt + the tool results that accumulate and are
   re-sent). `AI_USER_DAILY_TOKEN_BUDGET` was raised to **150,000** for exactly this reason. A real
   turn measured 4,700–6,000 tokens and reconcile refunds the difference immediately, so the practical
   limit is dozens of turns/day/user — but only **2 reservations can be in flight at once** for one
@@ -415,7 +415,7 @@ Agent-specific env (deploy-time, §8.1 restart rules apply):
 
 | Key | Holds | TTL |
 |---|---|---|
-| `agent:sess:<sessionId>` | the conversation: history trimmed to 24 items **on a whole-turn boundary**, the grounding set (each array capped at 400 entries), the live offer | 30 min, refreshed per turn |
+| `agent:sess:<sessionId>` | the conversation: history trimmed to the last 24 **spoken** items (`user`/`assistant` only — tool traffic is never persisted), the grounding set (each array capped at 400 entries), the live offer | 30 min, refreshed per turn |
 | `agent:prop:<proposalId>` | `{userId, proposal}` — the offer alone, for the confirm path | 10 min |
 | `agent:rpm:*` / `agent:confirm:rpm:*` | admission counters | 60 s |
 | `ai:tok:*`, `ai:breaker:state` | the **shared** AI budget + breaker (§6.2) | as §6.2 |

@@ -349,7 +349,6 @@ interface AgentGrounding {
   typeKeys: string[];          // `${doctorId}|${typeId}` — a type is bound to ITS doctor
   slotKeys: string[];          // `${doctorId}|${typeId}|${ISO instant}` — slots actually OFFERED
   quotedInstants: string[];    // every ISO instant emitted — checked by the reply scan
-  quotedLocalTimes: string[];  // every doctor-local `HH:MM` the slot tool rendered
 }
 ```
 
@@ -418,7 +417,7 @@ NFKC normalize → strip the four sentinels (`<<<PATIENT_MESSAGE`, `PATIENT_MESS
 
 Caps: patient message **500**, doctor/type name **80**, doctor bio **240**, specialty name **80**,
 reply **600**. One further cap lives in the loop rather than the sanitizer: a serialized tool result
-above **`MAX_TOOL_RESULT_CHARS` (6,000)** is **replaced** — not truncated — by
+above **`MAX_TOOL_RESULT_CHARS` (8,000)** is **replaced** — not truncated — by
 `{ok:false, error:"That result was too large. Narrow the search."}`. Cutting JSON mid-object would
 hand the model an unparseable fragment, and the cap is what makes the reservation's context term
 (§7.3) a bound rather than a hope.
@@ -459,9 +458,10 @@ renders those itself (§5.2), precisely so the model never has to convert one.
 2. **Prices are not scanned at all.** The earlier `quotedPrices` grounding array was removed rather
    than wired up (the structured `proposal` is the authority). A model that says *"that will be $50"*
    when the fee is 45000 minor units passes untouched, on the same terms as (1).
-3. **`quotedLocalTimes` is collected but not scanned.** The slot tool records every local `HH:MM` it
-   rendered, and `groundReply` checks only `quotedInstants`. A hallucinated local time is therefore
-   not caught either — the data to catch it exists, the check does not.
+3. **Doctor-local times are not scanned either.** The slot tool renders a local `HH:MM` for every
+   slot, but `groundReply` checks only `quotedInstants`; local times are neither recorded in the
+   grounding set nor matched in the prose. A hallucinated local time is therefore not caught, on
+   the same terms as (1).
 
 ## 7. Session state, guards and the loop
 
@@ -548,8 +548,8 @@ actually enforces:
 ```
 worstCase = maxModelCalls × (maxOutputTokens + FIXED_PROMPT_TOKENS)      // output + fixed prompt
           + maxModelCalls × maxToolCalls × MAX_TOOL_RESULT_TOKENS        // accumulating context
-          = 4 × (800 + 1400) + 4 × 8 × 1500
-          = 56,800 tokens at the defaults
+          = 4 × (800 + 1400) + 4 × 8 × 2000
+          = 72,800 tokens at the defaults
 ```
 
 - **output** — every model call may emit its full ceiling;
@@ -579,7 +579,7 @@ guard's `reserve()` already takes a per-call worst case, which is the only thing
 differs between an agent turn and a complaint parse.
 
 **The sizing was revisited when the reservation was.** At the old default
-(`AI_USER_DAILY_TOKEN_BUDGET = 20,000`) a single 56,800-token reservation would not have fit at all,
+(`AI_USER_DAILY_TOKEN_BUDGET = 20,000`) a single 72,800-token reservation would not have fit at all,
 and even the earlier 11,200 figure left a patient ~4 turns/day while transiently consuming 56% of the
 budget the complaint parser depends on — one agent turn in flight could 429 a parse. The default is
 therefore now **150,000** (`src/lib/config/env.ts`).
@@ -707,7 +707,7 @@ Session state in Redis means a turn costs **zero DB reads before the first tool 
     `502 BookingAgentLoopExhausted`, a distinct code from a provider failure.
 22. Each round is issued with the **remaining** turn budget, so a slow round shortens the next one
     rather than extending the request.
-23. A tool result above 6,000 serialized chars is **replaced** by a short error payload, never
+23. A tool result above 8,000 serialized chars is **replaced** by a short error payload, never
     truncated mid-JSON.
 24. A `refused` outcome is `422`; an `incomplete` (truncated) outcome is `502` and is **never**
     partially used.
@@ -802,7 +802,7 @@ Two boot-time `superRefine` rules:
    narrate). Caught at boot rather than per request.
 
 Note one **shared** default that moved for this module: `AI_USER_DAILY_TOKEN_BUDGET` is now
-**150,000** (was 20,000), because a single agent turn reserves a worst case of 56,800 (§7.3, §7.4).
+**150,000** (was 20,000), because a single agent turn reserves a worst case of 72,800 (§7.3, §7.4).
 
 Registering the module constructs nothing: the OpenAI SDK client is still built lazily on first use,
 so a deployment with `BOOKING_AGENT_ENABLED=false` never needs a key.
@@ -846,14 +846,14 @@ so a deployment with `BOOKING_AGENT_ENABLED=false` never needs a key.
    that hits the deadline mid-loop gets `502 BookingAgentLoopExhausted` with no partial result.
 2. **The 10-minute proposal TTL is a first guess**, chosen before real usage existed.
 3. **Should the reply scan cover prices, doctor-local times, and relative times?** Today it matches
-   absolute ISO instants only. `quotedLocalTimes` is already collected and unchecked, and prices are
-   not grounded at all (§6.4). Extending the scan is cheap; the argument against is that the
+   absolute ISO instants only. Local times and prices are not grounded at all (§6.4). Extending the
+   scan is cheap; the argument against is that the
    safe-fallback substitution gets more frequent for a gap the `proposal` panel already closes.
 4. **Should confirm carry its own daily budget?** It spends no tokens, so today it only carries an
    RPM limit plus strict idempotency.
 5. **No `ai_inferences` row per turn** (§7.4) means agent spend cannot be queried durably, only
    observed in logs. If agent traffic grows, that is the first observability gap to close.
-6. **The 56,800-token worst-case reservation is a ceiling, not a forecast.** A measured turn cost
-   4,700–6,000 tokens, so the reservation over-reserves by ~10×. That is the safe direction, but it
+6. **The 72,800-token worst-case reservation is a ceiling, not a forecast.** A measured turn cost
+   4,700–6,000 tokens, so the reservation over-reserves by ~12×. That is the safe direction, but it
    also means concurrent turns from one patient contend for the daily budget far earlier than their
    real spend warrants — a per-round incremental reservation is the obvious refinement.

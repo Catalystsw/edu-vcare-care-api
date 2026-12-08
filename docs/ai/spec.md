@@ -1217,7 +1217,7 @@ estimation off", which is the safe default.
 `AI_USER_DAILY_TOKEN_BUDGET=150000` and `AI_GLOBAL_DAILY_TOKEN_BUDGET=1000000`. At roughly ~1,200 tokens
 per parse that is about **125 parses per user per day** and **~830 platform-wide per day**. The
 per-user figure was `20000` (~16 parses) until **Phase 2d**: the booking agent shares this counter and
-reserves a worst-case *turn* of 56,800 tokens, which no longer fitted
+reserves a worst-case *turn* of 72,800 tokens, which no longer fitted
 ([booking-agent/spec.md](../booking-agent/spec.md) §7.3–§7.4). Both are
 env-tunable at deploy time and are **recorded in the runbook for tuning once real usage exists** (§15.3),
 together with who may raise them and the `AiSpendCapReached` alert that says when to look.
@@ -1612,7 +1612,7 @@ not block the build — the code path ships, its coverage does not.
 | `app.set('trust proxy', …)` | **Enabled (`1`)** — a called-out Phase-1 touch that also converts the existing public-search limiter from one shared ALB bucket to genuine per-client buckets (a latent bug fixed, not a regression); existing limiter tests re-checked in the same commit | §7.1.1, build step 0.7 |
 | Red-flag keyword backstop | **Implemented, escalate-only** — phrase-level, English-only v1, composes after the rule-14 coherence step, audited as `ai.red_flag_escalated`. The "fail safe to emergency on validation failure" variant was **rejected**: invalid output stays a `502` | §12.3, §12.4, tests 23a–23f |
 | `OPENAI_MODEL` default | **`gpt-5.4-mini-2026-03-17`** — mini tier for a cheap extraction task, **pinned dated snapshot** so a regression stays attributable under a versioned prompt; `gpt-5.5` is the documented upgrade path; the account's `gpt-5.6-*` (`luna`/`sol`/`terra`) variants were **not** chosen (no mini tier, unpinned names) | §14.1 |
-| Budget defaults | **`AI_USER_DAILY_TOKEN_BUDGET=150000` (raised from 20,000 in Phase 2d — the booking agent shares this counter and reserves a worst-case turn of 56,800), `AI_GLOBAL_DAILY_TOKEN_BUDGET=1000000`** — env-tunable, recorded in the runbook for tuning once real usage exists. The price envs are **unverified placeholders** feeding only the estimated-cost log line, never enforcement | §14.2, §14.3, §15.3 |
+| Budget defaults | **`AI_USER_DAILY_TOKEN_BUDGET=150000` (raised from 20,000 in Phase 2d — the booking agent shares this counter and reserves a worst-case turn of 72,800), `AI_GLOBAL_DAILY_TOKEN_BUDGET=1000000`** — env-tunable, recorded in the runbook for tuning once real usage exists. The price envs are **unverified placeholders** feeding only the estimated-cost log line, never enforcement | §14.2, §14.3, §15.3 |
 | Idempotency strictness | **Non-strict** — the `Idempotency-Key` header is honored when supplied, not required; `strict: true` stays reserved for booking/reschedule/cancel | §3.5 |
 
 Retained from v1.0 and unchanged by review: the **reservation lives in the service, not middleware**

@@ -153,7 +153,8 @@ Tracking issue **#28**. Build order per CLAUDE.md §18. `[ ]` → `[~]` → `[x]
 
 ## Review pass (2026-08-02) — what the code review changed
 
-`docs/booking-agent/reviews/review-20260802-0735.md` found the core guarantee intact ("no path was
+`docs/booking-agent/reviews/review-20260802-0735.md` (since deleted — see *Closing pass* below) found the
+core guarantee intact ("no path was
 found by which model output, an injected bio, or a client field can produce a consultation with
 unshown terms") and 13 defects around it. The fixes below landed **after** the first version of this
 spec was written, which is why the spec's numbers differ from the manual-QA run's:
@@ -207,7 +208,25 @@ spec was written, which is why the spec's numbers differ from the manual-QA run'
     `addTime`/`toMs` (CLAUDE.md §8).
 
 **Still open after the pass** (recorded, not fixed): the prose scan still ignores prices and
-doctor-local times (deviation 6), and there is still no per-turn `ai_inferences` row, so the demo
-script's spend-log step still prints nothing (deviations 3 and 7). The review file remains in
-`reviews/` with its checkboxes unticked — it is a historical record, and the items above are the
-authoritative statement of what changed.
+doctor-local times (deviation 6), and there is still no per-turn `ai_inferences` row (deviation 3).
+
+### Closing pass (as built)
+
+The final review round left four findings open; all four are resolved in the shipped code, and the
+figures quoted earlier in this log are superseded where they differ:
+
+23. **A single doctor's payload is bounded, not just the doctor count.** `search_doctors` now slices
+    to 3 specialties and 4 consultation types per doctor, and `MAX_TOOL_RESULT_CHARS` is **8,000**
+    (measured worst case ~6.4k), so `MAX_TOOL_RESULT_TOKENS` is 2,000 and the worst-case reservation
+    is **72,800** — not the 56,800 / 6,000-char figures in item 15.
+24. **Tool traffic is no longer persisted.** `spokenTurnsOnly` keeps only `user`/`assistant` items,
+    replacing the `trimToTurns` fix in item 14: a `tool_result` can no longer be orphaned, and no
+    tool payload is carried into a later turn's prompt (spec §7.1).
+25. **`quotedLocalTimes` was deleted** rather than left collected-but-unread (deviation 6); the gap
+    it described is stated in spec §6.4.
+26. **The turn deadline is 90 s**, not the 45 s of item 16 — sized from measured rounds (spec §7.5).
+27. **Housekeeping before merge:** an unrelated `playground.zip` scratch archive and the unused
+    `@modelcontextprotocol/sdk` dependency were removed.
+
+With every finding resolved, `reviews/review-20260802-0735.md` was deleted per the review lifecycle
+(CLAUDE.md §22: absence = clean). The items above are the authoritative statement of what changed.

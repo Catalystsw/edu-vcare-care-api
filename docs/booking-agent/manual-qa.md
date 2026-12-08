@@ -17,8 +17,8 @@ Redis 7, and the **real OpenAI API** — via `scripts/demo-booking-agent.sh`.
 
 > **This run predates the review-fix pass of the same day.** The flow, the audit rows and the token
 > counts below are exactly what happened; the code has since gained a 90-second turn deadline, a
-> bracketed slot re-check window, whole-turn history trimming, a bounded tool result and a larger
-> (56,800-token) worst-case reservation — see [tasks.md](./tasks.md) "Review pass". None of those
+> bracketed slot re-check window, spoken-turns-only history, a bounded tool result and a larger
+> (72,800-token) worst-case reservation — see [tasks.md](./tasks.md) "Review pass". None of those
 > changes the outcome recorded here, and none of them has been re-verified by hand.
 
 > **Scope, stated up front: this was ONE happy-path run.** Two turns and one confirmation. The

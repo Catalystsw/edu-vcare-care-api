@@ -106,8 +106,8 @@ Two server-side mechanisms make this more than a convention:
 - ➖ **A turn costs several model calls.** Measured live: 4,701 tokens for a search+slots turn and
   6,030 for a proposal turn. The guard must reserve a **worst-case turn** — output plus the fixed
   prompt on every call plus the tool results that accumulate and are re-sent
-  (`maxModelCalls × (maxOutputTokens + 1400) + maxModelCalls × maxToolCalls × 1500` = **56,800** at
-  the defaults). It over-reserves by ~10× against a measured turn, which is the safe direction
+  (`maxModelCalls × (maxOutputTokens + 1400) + maxModelCalls × maxToolCalls × 2000` = **72,800** at
+  the defaults). It over-reserves by ~12× against a measured turn, which is the safe direction
   ([ADR 0012](./0012-token-budget-reserve-reconcile.md)) but forced the shared
   `AI_USER_DAILY_TOKEN_BUDGET` default up from 20,000 to 150,000.
 - ➖ **The agent shares complaint parsing's daily AI budget.** Exhausting it takes *both* surfaces
