@@ -8,6 +8,7 @@ import {rateLimitStrict} from '../../lib/http/rate-limit-strict';
 import {idempotency} from '../../lib/idempotency/idempotency';
 import {toMs} from '../../pkg/utils/time';
 import type {AiController} from './controller/ai.controller';
+import {bookingAgentRoutes} from './agent/routes';
 import {icd10Routes} from './icd10/routes';
 import {AI_CONTROLLER} from './tokens';
 
@@ -41,6 +42,11 @@ export const aiRoutes = Router();
 // the parent's `restrictTo('patient')` is applied PER ROUTE below and never router-wide: the two
 // surfaces under `/ai` deliberately serve opposite audiences.
 aiRoutes.use('/icd10', icd10Routes);
+
+// Phase-2d booking agent (tool calling). Mounted alongside `/icd10` and, like it, carrying its OWN
+// role guard — PATIENT-only, the exact opposite of ICD-10's doctor+admin audience. That opposition
+// is why `restrictTo` is applied PER ROUTE throughout this file and never router-wide.
+aiRoutes.use('/booking-agent', bookingAgentRoutes);
 
 // Middleware order is load-bearing:
 //   1. authenticate            -> 401

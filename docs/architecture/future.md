@@ -4,9 +4,9 @@ owner: care-team
 service: care-service
 status: stable
 diataxis: explanation
-last_verified: 2026-07-31
-tags: [architecture, future, ai, llm, phase-2a, events, explanation]
-related: [system-design, medical-records, integration-and-resilience, adr-0010]
+last_verified: 2026-08-02
+tags: [architecture, future, ai, llm, phase-2a, phase-2d, events, explanation]
+related: [system-design, medical-records, integration-and-resilience, adr-0010, adr-0015]
 ---
 
 # Future (out of MVP scope)
@@ -14,7 +14,7 @@ related: [system-design, medical-records, integration-and-resilience, adr-0010]
 What Care deliberately does **not** build yet, recorded so the boundary stays intentional. Nothing
 here is in the MVP; see CLAUDE.md §18–§19.
 
-## 1. Phase-2 AI — one capability shipped inside Care, four still deferred
+## 1. Phase-2 AI — three capabilities shipped inside Care, two still deferred
 
 > **Amended 2026-07-31 ([ADR 0010](../adr/0010-llm-integration-inside-care.md)).** This section
 > previously asserted: *"AI is **not** a module inside Care — it is a **separate future service**."*
@@ -88,12 +88,58 @@ summarization) or tool calling with real state changes.
 the order file. The lay → clinical bridge rests entirely on the embedding model and is
 **unvalidated** until the eval set runs.
 
+### 1.1b Amendment (2026-08-02, third pass) — Phase 2d, the booking agent, also shipped inside Care
+
+> The §1.2 table below previously listed the **booking agent** as *"deferred — needs tool definitions
+> + a guard review"*, and [ADR 0010](../adr/0010-llm-integration-inside-care.md) named **tool calling
+> with real state changes** as the *other* trigger to extract. **That trigger has now fired too, and
+> was again knowingly not acted on** — see [ADR 0015](../adr/0015-booking-agent-tool-calling.md).
+> Both halves of ADR 0010's stated trigger have now fired without extraction.
+
+Phase 2d ships `src/app/ai/agent/` plus a second method on the existing provider seam
+(`LlmClient.createWithTools`). It exposes two patient-only endpoints,
+`POST /ai/booking-agent/messages` and `POST /ai/booking-agent/bookings`, and adds **no migration and
+no table** — its only persistence is two Redis key families and two `audit_logs` actions.
+
+Why it still does not change Care's shape:
+
+- **The model never writes.** All three tools (`search_doctors`, `find_available_slots`,
+  `propose_booking`) are read-only; `propose_booking` returns a **server-authored offer**. A booking
+  is created only by a separate endpoint that takes a human confirmation and has **no LLM in its
+  path**, through the existing `ConsultationsService.book()` — so every Phase-1 booking rule and the
+  `btree_gist` non-overlap constraint apply unchanged and can never drift.
+- **The confirmation body cannot state the terms.** Only `{sessionId, proposalId}`; the server reads
+  the terms back from its own record.
+- **Grounded server-side.** Every doctor id, type id and slot instant the model uses must be one the
+  session actually retrieved — a hallucinated UUID or a rounded time is refused before it reaches a
+  query, the pattern the ICD-10 RAG layer established.
+- **The provider seam did not widen** — `createWithTools` is a second method on `llm-client.ts`, so
+  ADR 0010's one-folder-imports-`openai` invariant stays literally true.
+- **The dependency edge stays one-way.** The agent calls booking; **booking never calls the agent**,
+  enforced by the architectural test — a provider outage cannot touch the manual booking path.
+- **Its own kill switch** (`BOOKING_AGENT_ENABLED`, default off) and a loop bounded on both model
+  calls and tool calls.
+- **No new data at rest** — the patient's message is never persisted or logged (ADR 0011, extended).
+
+The honest costs: the agent **shares** complaint parsing's daily token budget and RPM limits rather
+than owning its own (exhausting one takes both down), there is **no `ai_inferences` row per turn** so
+agent spend is only visible in a log line, and the reply prose scan is **non-fatal and matches
+absolute ISO instants only**. Detail in [`../booking-agent/spec.md`](../booking-agent/spec.md) and
+its [tasks.md](../booking-agent/tasks.md).
+
+**Scope shipped is the base flow only** — search → pick a doctor → pick a slot → offer → confirm.
+**Reschedule, cancel, no-show, the waiting room and multi-agent orchestration are deliberately left
+as student exercises**: each is the same bounded loop with a different tool list, so they add surface
+area rather than a new technique.
+
 ### 1.2 Still deferred (and why the separate-service reasoning stands)
 
-The remaining PRD §12 capabilities are **not** built, and each needs a substrate Care deliberately
-does not have — a vector store, a retrieval layer, or tool definitions with real state changes. When
-one of them is taken on, it is the trigger to extract the module into the separate **AI & Retrieval**
-service along the path in ADR 0010, rather than to grow Care further. Care stays the system of
+The remaining PRD §12 capabilities — **pre-consult summary** and **help RAG** — are **not** built.
+Both need what the shipped three do not: Care's **own** data (records, `help_articles`) inside a
+retrieval or generation loop. That, not a vector store or tool definitions, is now the sharpened
+trigger to extract the module into the separate **AI & Retrieval** service along the path in ADR 0010
+rather than to grow Care further — the original two triggers (a vector store; tool calling with real
+state changes) have both fired and both been deferred, in ADR 0013 and ADR 0015. Care stays the system of
 record; the AI service would read/write through Care's API and produce **drafts only**, with the
 governing rule unchanged: **every AI clinical artifact is a draft the doctor confirms**, and red-flag
 symptoms escalate to a human.
@@ -104,7 +150,7 @@ symptoms escalate to a human.
 | Pre-consult summary | summarize history for the doctor before the session | deferred — a second surface | draft; never overwrites the record |
 | ICD-10 suggestion | embeddings retrieval **+ a RAG layer** over it | **shipped in Care (Phase 2b + 2c)** — `GET /ai/icd10/search` and `POST /ai/icd10/ask` | advisory only; grounded in the retrieved shortlist (an invented code is a 502); the assigned doctor sets `diagnosis_code`; no FK, no `records → ai` edge |
 | Help RAG | retrieval-augmented answers over `help_articles` | **not built — reserved as a student exercise.** The retrieval + grounded-generation pattern is fully demonstrated by ICD-10 (Phase 2c); this adds a different corpus, not a different technique — and being Care's OWN data, it is the capability that would trigger extraction | non-clinical; cites source articles |
-| Booking agent | conversational discovery→booking | deferred — needs tool definitions + a guard review | uses the same public API + guards; no privileged path |
+| Booking agent | conversational discovery→booking via tool calling | **shipped in Care (Phase 2d)** — `POST /ai/booking-agent/messages` + `POST /ai/booking-agent/bookings`; base flow only, reschedule/cancel/no-show left as exercises | the model **never writes**: read-only tools, a server-authored offer, a human confirmation, and the booking goes through the existing `ConsultationsService.book()`; ids and slot instants grounded server-side; no privileged query path |
 
 No AI output is ever written to a `medical_records` clinical field without the assigned doctor's
 explicit confirmation (§13.14–§13.16 still hold).

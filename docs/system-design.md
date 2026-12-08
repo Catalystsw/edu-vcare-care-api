@@ -4,9 +4,9 @@ owner: care-team
 service: care-service
 status: stable
 diataxis: explanation
-last_verified: 2026-07-31
+last_verified: 2026-08-02
 tags: [system-design, architecture, router, explanation]
-related: [service-card, overview, adr-0001, adr-0002, adr-0003, adr-0010]
+related: [service-card, overview, adr-0001, adr-0002, adr-0003, adr-0010, adr-0013, adr-0015]
 ---
 
 # Care Service — System Design (router)
@@ -42,6 +42,18 @@ is one-way** — `ai → specialties`, `ai → audit`, and nothing depends on `a
 enforces it; `/api/health` never probes the provider). Known limitations are recorded plainly in
 [architecture/future.md](./architecture/future.md) §1.1 and [ai/manual-qa.md](./ai/manual-qa.md): the
 red-flag backstop is not clinically validated, is English-only, and matches contiguous phrases only.
+
+**Phase 2b–2d add two sub-modules under `ai`**, each with its own kill switch and its own routes,
+sharing one provider seam: **`ai/icd10`** — ICD-10-CM semantic search over pgvector plus a grounded
+RAG ask layer, doctor/admin, advisory ([ADR 0013](./adr/0013-vector-store-inside-care.md)); and
+**`ai/agent`** — the Phase-2d **booking agent** (OpenAI tool calling), patient-only
+([ADR 0015](./adr/0015-booking-agent-tool-calling.md)). The agent adds **no table and no migration**:
+its state is Redis-only and its durable record is two `audit_logs` actions. **The model never
+writes** — its three tools are read-only, and a consultation is created only by a separate
+human-confirmation endpoint with no LLM in its path, through the existing `ConsultationsService`. The
+edge stays one-way in both cases: **booking never calls the agent**, so a provider outage cannot
+touch the manual booking path. Detail in [booking-agent/spec.md](./booking-agent/spec.md) and
+[icd10/spec.md](./icd10/spec.md).
 
 Shared infra the modules build on: the `identity-client` + service-token exchange, the storage
 **presigner** (presigned expiring URLs, ADR 0006), the in-process **audit writer** seam,
@@ -84,6 +96,9 @@ only**, keyed per **principal**), and — Phase-2a — the `lib/llm-client` prov
 | [adr/0010-llm-integration-inside-care.md](./adr/0010-llm-integration-inside-care.md) | Phase-2a LLM complaint parsing is a module **inside** Care, not the PRD's separate AI service (a recorded deviation, with an extraction path) |
 | [adr/0011-no-raw-complaint-text-at-rest.md](./adr/0011-no-raw-complaint-text-at-rest.md) | an AI inference persists only `input_sha256` + `input_chars` — never the complaint text, in no column, log, or audit field |
 | [adr/0012-token-budget-reserve-reconcile.md](./adr/0012-token-budget-reserve-reconcile.md) | AI spend is capped in **tokens** by a reserve→reconcile guard that fails closed, not by a request count or a post-hoc counter |
+| [adr/0013-vector-store-inside-care.md](./adr/0013-vector-store-inside-care.md) | the Phase-2b vector store (pgvector, ICD-10 embeddings) also ships **inside** Care — ADR 0010's first extraction trigger, fired and not acted on |
+| [adr/0014-icd10-cm-source-and-lay-term-gap.md](./adr/0014-icd10-cm-source-and-lay-term-gap.md) | why ICD-10-CM (not WHO ICD-10), and the measured lay-synonym gap in the CDC source |
+| [adr/0015-booking-agent-tool-calling.md](./adr/0015-booking-agent-tool-calling.md) | the booking agent **proposes**, the human confirms, the server executes — `book_consultation` is deliberately not a tool (ADR 0010's second trigger, also deferred) |
 
 ---
 _Cross-service context (Identity's contract, who-calls-whom, platform data ownership) lives in the

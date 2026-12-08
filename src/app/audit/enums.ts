@@ -20,6 +20,14 @@ export enum AuditAction {
   // label (only counts and the non-reversible input_sha256 fingerprint).
   AiComplaintParse = 'ai.complaint_parse',
   AiRedFlagEscalated = 'ai.red_flag_escalated',
+  // Phase-2d booking agent (docs/booking-agent/spec.md §11). BOTH halves of the flow are attested,
+  // because the interesting forensic question is not "was a consultation created" (the
+  // `consultations` row answers that) but "did a model propose it, and did the patient actually
+  // confirm what the model proposed". A proposal with no matching confirmation is a patient who
+  // walked away; a confirmation is always preceded by a proposal, and an audit trail where it is
+  // not is the signal that something bypassed the flow.
+  AgentBookingProposed = 'agent.booking_proposed',
+  AgentBookingConfirmed = 'agent.booking_confirmed',
 }
 
 // The kind of resource an entry is about. Persisted to `entity_type`.

@@ -1,5 +1,9 @@
 import OpenAI from 'openai';
-import type {Response as OpenAiResponse, ResponseOutputItem} from 'openai/resources/responses/responses';
+import type {
+  Response as OpenAiResponse,
+  ResponseCreateParamsNonStreaming,
+  ResponseOutputItem,
+} from 'openai/resources/responses/responses';
 import {inject, injectable} from 'tsyringe';
 import {env} from '../config/env';
 import {TOKENS} from '../di/tokens';
@@ -18,8 +22,12 @@ import {toSafeLogFields} from './sanitize';
 import type {
   BreakerSnapshot,
   LlmCallOutcome,
+  LlmConversationItem,
   LlmJsonRequest,
   LlmThrownClassification,
+  LlmToolCall,
+  LlmToolOutcome,
+  LlmToolRequest,
   LlmUsage,
 } from './types';
 
@@ -61,10 +69,79 @@ export class LlmClient {
 
   constructor(@inject(TOKENS.Logger) private readonly logger: Logger) {}
 
-  // The single provider call. Returns a discriminated outcome for the three things the provider can
-  // legitimately produce (ok / refused / incomplete) and THROWS an LlmError for transport, config
-  // and breaker failures. Never throws a raw SDK error.
+  // The single STRUCTURED-OUTPUT provider call. Returns a discriminated outcome for the three
+  // things the provider can legitimately produce (ok / refused / incomplete) and THROWS an LlmError
+  // for transport, config and breaker failures. Never throws a raw SDK error.
   async createJson(req: LlmJsonRequest): Promise<LlmCallOutcome> {
+    const {response, usage, latencyMs} = await this.call(
+      {
+        // TRUSTED channel — the system prompt. User text can never occupy it.
+        instructions: req.instructions,
+        // UNTRUSTED, sentinel-delimited patient data.
+        input: req.input,
+        max_output_tokens: req.maxOutputTokens,
+        text: {
+          format: {
+            type: 'json_schema',
+            name: req.schemaName,
+            schema: req.schema as Record<string, unknown>,
+            // The model has NO free-text output channel (ai spec §5.4, §5.5).
+            strict: true,
+          },
+        },
+        // Deliberately absent: tools — this surface has no tool channel to hijack.
+      },
+      req,
+    );
+    return this.toOutcome(response, usage, latencyMs, req.correlationId);
+  }
+
+  // The TOOL-CALLING provider call (docs/booking-agent/spec.md §4). ONE round trip, not a loop: the
+  // caller owns the loop, because only the caller knows how to execute a tool, how many rounds it
+  // will allow, and how to charge them against a token reservation. Keeping the loop OUT of the
+  // client is what keeps the client capability-free and the round cap auditable in one place.
+  //
+  // Shares every guarantee of `createJson` — they run the same `call()` below.
+  async createWithTools(req: LlmToolRequest): Promise<LlmToolOutcome> {
+    const {response, usage, latencyMs} = await this.call(
+      {
+        instructions: req.instructions,
+        // The conversation so far. Every item is mapped explicitly below — a caller can never hand
+        // a raw SDK item straight through.
+        // The cast is the SEAM: `toProviderItem` builds each shape by hand from our own closed
+        // union, so the only thing being asserted here is that a hand-built literal matches the
+        // SDK's very wide `ResponseInputItem` union — which it cannot narrow structurally.
+        input: req.items.map(toProviderItem) as unknown as ResponseCreateParamsNonStreaming['input'],
+        max_output_tokens: req.maxOutputTokens,
+        tools: req.tools.map((tool) => ({
+          type: 'function' as const,
+          name: tool.name,
+          description: tool.description,
+          parameters: tool.parameters as Record<string, unknown>,
+          // The provider validates arguments against the schema before calling. The server
+          // validates them AGAIN — a provider guarantee is not a security boundary.
+          strict: true,
+        })),
+        // 'auto': the model decides between calling a tool and answering. Never 'required' — a turn
+        // that only needs a clarifying question must be able to produce one without a tool call.
+        tool_choice: 'auto',
+        // NO `text.format` here. Forcing a JSON schema onto a turn that may legitimately end in a
+        // tool call (and whose final answer is prose the patient reads) would fight the tool
+        // channel; the reply is bounded and validated by the caller instead.
+      },
+      req,
+    );
+    return this.toToolOutcome(response, usage, latencyMs, req.correlationId);
+  }
+
+  // THE ONE RETRY LOOP. Both public methods funnel through it, so the breaker, the deadline
+  // arithmetic, the accumulate-usage-across-attempts rule and the error classification exist
+  // exactly once. It returns the raw provider response plus the accumulated usage; mapping the
+  // response to an outcome is each caller's own concern.
+  private async call(
+    body: Omit<ResponseCreateParamsNonStreaming, 'model' | 'store' | 'user' | 'stream'>,
+    req: {maxOutputTokens: number; userHash: string; correlationId?: string; timeoutMs?: number},
+  ): Promise<{response: OpenAiResponse; usage: LlmUsage; latencyMs: number}> {
     if (!(await this.breaker.allow())) {
       throw LlmBreakerOpenError;
     }
@@ -94,28 +171,16 @@ export class LlmClient {
       try {
         response = await this.client().responses.create(
           {
+            ...body,
             model: env.openai.model,
-            // TRUSTED channel — the system prompt. User text can never occupy it.
-            instructions: req.instructions,
-            // UNTRUSTED, sentinel-delimited patient data.
-            input: req.input,
-            max_output_tokens: req.maxOutputTokens,
             // The provider retains NO copy of the complaint (ai spec §10.3, ADR 0011).
             store: false,
             // sha256(userId) — an abuse signal, never an identifier.
             user: req.userHash,
-            text: {
-              format: {
-                type: 'json_schema',
-                name: req.schemaName,
-                schema: req.schema as Record<string, unknown>,
-                // The model has NO free-text output channel (ai spec §5.4, §5.5).
-                strict: true,
-              },
-            },
             // Deliberately absent: previous_response_id (no cross-user context bleed by
-            // construction), tools (no surface to hijack), stream, temperature/top_p (several
-            // current models reject them; the strict schema — not sampling — constrains output).
+            // construction — conversation state is OURS, in Redis, bound to a user), stream,
+            // temperature/top_p (several current models reject them; the schema and the server-side
+            // grounding checks — not sampling — constrain output).
           },
           {timeout: attemptTimeoutMs},
         );
@@ -163,9 +228,9 @@ export class LlmClient {
       }
 
       // The provider answered. Every branch below is a HEALTHY provider, so the breaker closes
-      // before we decide whether the CONTENT is usable.
+      // before the CALLER decides whether the CONTENT is usable.
       await this.breaker.onSuccess();
-      return this.toOutcome(response, usage, latencyMs, req.correlationId);
+      return {response, usage, latencyMs};
     }
   }
 
@@ -237,6 +302,78 @@ export class LlmClient {
     }
 
     return {kind: 'ok', text, ...base};
+  }
+
+  // Map a tool-calling response (docs/booking-agent/spec.md §4.3). Guard order matches `toOutcome`
+  // deliberately: refusal, then incomplete, then unexpected state — a refused or truncated turn must
+  // never be mistaken for "the model chose to answer with no tools".
+  private toToolOutcome(
+    response: OpenAiResponse,
+    usage: LlmUsage,
+    latencyMs: number,
+    correlationId?: string,
+  ): LlmToolOutcome {
+    const base = {usage, model: response.model, responseId: response.id, latencyMs};
+
+    if (this.hasRefusal(response)) {
+      return {kind: 'refused', reason: 'model_refusal', ...base};
+    }
+
+    if (response.status === 'incomplete') {
+      const reason = response.incomplete_details?.reason;
+      if (reason === 'content_filter') {
+        return {kind: 'refused', reason: 'content_filter', ...base};
+      }
+      // A truncated turn is a HARD failure even when it contains a complete-looking tool call: the
+      // model may have been mid-way through a second call that we would silently never execute.
+      return {kind: 'incomplete', reason: reason ?? 'unknown', ...base};
+    }
+
+    if (response.status !== 'completed') {
+      this.logger.warn('LLM tool response in an unexpected state', {
+        provider: 'openai',
+        responseId: response.id,
+        responseStatus: response.status ?? 'unknown',
+        correlationId,
+        latencyMs,
+      });
+      throw llmUnavailable({usage});
+    }
+
+    // TOOL CALLS WIN over any text in the same response. A model that both narrates and calls a
+    // tool is still mid-turn; returning its text would end the loop early and drop the call.
+    const calls: LlmToolCall[] = [];
+    for (const item of response.output ?? []) {
+      const fn = item as {type?: string; call_id?: unknown; name?: unknown; arguments?: unknown};
+      if (fn.type !== 'function_call') continue;
+      if (typeof fn.call_id !== 'string' || typeof fn.name !== 'string') continue;
+      calls.push({
+        callId: fn.call_id,
+        name: fn.name,
+        // Raw provider text, capped at extraction exactly like `output_text`. Parsing is the
+        // CALLER's job; an oversize argument blob is truncated to '' so the caller's JSON.parse
+        // fails cleanly into a tool error rather than the caller reasoning over half an object.
+        argumentsJson:
+          typeof fn.arguments === 'string' && fn.arguments.length <= MAX_OUTPUT_CHARS
+            ? fn.arguments
+            : '',
+      });
+    }
+    if (calls.length > 0) return {kind: 'tool_calls', calls, ...base};
+
+    const text = this.extractText(response);
+    if (text === null || text.length === 0 || text.length > MAX_OUTPUT_CHARS) {
+      this.logger.warn('LLM tool turn produced neither a tool call nor usable text', {
+        provider: 'openai',
+        responseId: response.id,
+        outputChars: text?.length ?? 0,
+        maxOutputChars: MAX_OUTPUT_CHARS,
+        correlationId,
+        latencyMs,
+      });
+      throw llmOutputInvalid({usage});
+    }
+    return {kind: 'text', text, ...base};
   }
 
   private hasRefusal(response: OpenAiResponse): boolean {
@@ -377,6 +514,28 @@ export class LlmClient {
       maxRetries: 0,
     });
     return this.sdk;
+  }
+}
+
+// --- Conversation-item mapping --------------------------------------------------------------
+
+// Translate OUR conversation item into the provider's wire shape. Exhaustive by construction — a
+// new item kind fails to compile rather than being silently dropped from a turn's history.
+function toProviderItem(item: LlmConversationItem): Record<string, unknown> {
+  switch (item.kind) {
+    case 'user':
+      return {role: 'user', content: item.text};
+    case 'assistant':
+      return {role: 'assistant', content: item.text};
+    case 'tool_call':
+      return {
+        type: 'function_call',
+        call_id: item.callId,
+        name: item.name,
+        arguments: item.argumentsJson,
+      };
+    case 'tool_result':
+      return {type: 'function_call_output', call_id: item.callId, output: item.outputJson};
   }
 }
 

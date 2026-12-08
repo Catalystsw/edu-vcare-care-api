@@ -58,3 +58,20 @@ export function isPast(when: Date | number): boolean {
   const ms = typeof when === 'number' ? when * 1000 : when.getTime();
   return ms < Date.now();
 }
+
+// Render a UTC instant on a named timezone's wall clock. `hourCycle: 'h23'` so midnight is 00, not
+// 24. Used to hand the booking agent a doctor-local time it can quote verbatim — the model must
+// never compute one itself, because a time it derived is a time no tool returned.
+export function toWallClockParts(instant: Date, timeZone: string): {date: string; time: string} {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(instant);
+  const get = (type: string): string => parts.find((p) => p.type === type)?.value ?? '';
+  return {date: `${get('year')}-${get('month')}-${get('day')}`, time: `${get('hour')}:${get('minute')}`};
+}

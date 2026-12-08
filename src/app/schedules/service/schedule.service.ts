@@ -85,6 +85,18 @@ export class ScheduleService {
     return consultationTypeRepo.findByDoctorId(doctorId, conn ?? db);
   }
 
+  // BATCHED: active types for MANY doctors in one query, grouped by doctor id. The booking agent's
+  // `search_doctors` tool needs offerings for a whole page of doctors on every turn; calling
+  // `listConsultationTypes` in a loop would be a textbook N+1 on an LLM-driven hot path
+  // (CLAUDE.md §7, docs/booking-agent/spec.md §7). A doctor with no active type is simply absent
+  // from the map — the caller renders an empty list.
+  async listConsultationTypesForDoctors(
+    doctorIds: readonly number[],
+    conn?: Knex,
+  ): Promise<Map<number, ConsultationType[]>> {
+    return consultationTypeRepo.findByDoctorIds(doctorIds, conn ?? db);
+  }
+
   // ---- Controller-facing (ownership resolved from JWT user_id) ----
 
   // GET /doctors/me/working-hours.

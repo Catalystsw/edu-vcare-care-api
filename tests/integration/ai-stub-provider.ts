@@ -66,6 +66,30 @@ export function rawTextPayload(text: string, usage: StubUsage = DEFAULT_USAGE): 
   };
 }
 
+// A Responses-API success carrying one or more FUNCTION CALLS — the tool-calling turn
+// (docs/booking-agent/spec.md §4). Same wire shape the real provider emits: a `function_call`
+// output item per call, each with its own `call_id` the caller must echo back.
+export function toolCallsPayload(
+  calls: Array<{callId?: string; name: string; args: Record<string, unknown>}>,
+  usage: StubUsage = DEFAULT_USAGE,
+): StubReply {
+  return {
+    status: 200,
+    body: {
+      id: `resp_tools_${Math.random().toString(36).slice(2)}`,
+      model: DEFAULT_MODEL,
+      status: 'completed',
+      output: calls.map((call, i) => ({
+        type: 'function_call',
+        call_id: call.callId ?? `call_${i}_${Math.random().toString(36).slice(2, 8)}`,
+        name: call.name,
+        arguments: JSON.stringify(call.args),
+      })),
+      usage,
+    },
+  };
+}
+
 export function refusalPayload(usage: StubUsage = {input_tokens: 120, output_tokens: 0, total_tokens: 120}): StubReply {
   return {
     status: 200,

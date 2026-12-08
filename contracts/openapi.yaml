@@ -53,6 +53,15 @@ tags:
       independently of the `ai` surface. Retrieval only: no LLM, no RAG, no tool calling. Results are
       suggestions — the assigned doctor sets `diagnosis_code` by hand. See
       docs/adr/0013-vector-store-inside-care.md.
+  - name: booking-agent
+    description: >
+      Phase-2d conversational booking agent (OpenAI function calling). Patient-only, kill-switched
+      (`BOOKING_AGENT_ENABLED`, default off), bounded on model calls AND tool calls, and sharing the
+      `ai` surface's token budget and RPM limits. THE MODEL NEVER WRITES: its three tools are
+      read-only and `propose_booking` returns a server-authored OFFER. A booking is created only by
+      `POST /ai/booking-agent/bookings`, which takes a human confirmation, has no LLM in its path,
+      and calls the same `ConsultationsService.book()` as `POST /consultations`. See
+      docs/adr/0015-booking-agent-tool-calling.md.
   - name: internal
     description: Service-to-service endpoints (service token only)
   - name: ops
@@ -1437,6 +1446,213 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
 
+  # ──────────────────────────── booking agent ────────────────────────────────
+  /ai/booking-agent/messages:
+    post:
+      tags: [booking-agent]
+      summary: One conversational turn with the booking agent (patient)
+      description: >
+        Runs one bounded tool-calling turn. The model may call `search_doctors`,
+        `find_available_slots` and `propose_booking` — all READ-ONLY — and the turn ends in a short
+        reply plus, at most, one server-authored `proposal`. **Nothing is booked here.**
+
+
+        The response is two channels and a client must treat them differently: `reply` is model
+        prose (bounded, sanitized, prose-scanned) and is DISPLAY TEXT ONLY; `proposal` is authored by
+        the server from real reads of Care's own tables and is what the patient confirms.
+
+
+        Omit `sessionId` to start a conversation — the server mints one and returns it. A well-formed
+        `sessionId` that is unknown, expired, or belongs to another user returns **404, not 403** (no
+        existence leak); a Redis failure fails **closed** to the same 404 rather than silently
+        starting a fresh, ungrounded conversation.
+
+
+        GROUNDED SERVER-SIDE: every doctorId, typeId and slot instant the model passes to a tool must
+        be one this session actually retrieved. A hallucinated-but-well-formed UUID, or a time the
+        model rounded, is rejected before it can reach a query — the model sees a tool error and
+        recovers within the same turn.
+
+
+        The loop is capped on THREE axes — model calls (`BOOKING_AGENT_MAX_MODEL_CALLS`), tool calls
+        (`BOOKING_AGENT_MAX_TOOL_CALLS`) and a 90-second whole-turn wall-clock deadline, each round
+        being issued the remaining budget. Exhausting any of them is `502 BookingAgentLoopExhausted`.
+        Spend is reserved for a WORST-CASE TURN before the loop (output + fixed prompt + the tool
+        results that accumulate and are re-sent) and reconciled in `finally` (ADR 0012), against the
+        SHARED `ai` daily token budget. No `Idempotency-Key`: no domain row is written,
+        and replaying a cached turn would hide a new message from the conversation. The patient's
+        message is never persisted or logged.
+      operationId: sendBookingAgentMessage
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AgentMessageRequest'
+      responses:
+        '200':
+          description: The assistant's reply and, at most, one server-authored offer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentMessageResponse'
+        '400':
+          description: '`ValidationError` — `message` outside 1–500 chars, a malformed `sessionId`, or a message that is empty after sanitizing.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`Forbidden` — patient-only; a doctor or admin token is rejected.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '404':
+          description: >
+            `BookingAgentSessionNotFound` — the `sessionId` is unknown, expired, or belongs to
+            another user (deliberately identical for all three), or the session store was
+            unreachable and failed closed.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '422':
+          description: '`BookingAgentRefused` — the model declined, or the provider content-filtered the turn.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '429':
+          description: >
+            `TooManyRequests` — the per-user (`AI_USER_RPM`) or per-IP (`AI_IP_RPM`) one-minute
+            window; `Retry-After` is the seconds left in it. `AiDailyTokenBudgetExceeded` — the
+            caller's SHARED daily AI token budget; `Retry-After` is the seconds to the next UTC
+            midnight.
+          headers:
+            Retry-After:
+              required: true
+              schema: { type: integer, minimum: 1 }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '502':
+          description: >
+            `BookingAgentOutputInvalid` — a healthy provider returned an unusable turn (truncated,
+            neither a tool call nor usable text, or an empty reply); a truncated turn is never
+            partially used. `BookingAgentLoopExhausted` — the model-call or tool-call ceiling was
+            reached without an answer (a prompt/cap-tuning problem, not a provider incident, which
+            is why it has its own code).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '503':
+          description: >
+            `BookingAgentDisabled` (kill switch — zero I/O) · `BookingAgentUnavailable` (provider
+            down/timeout/rate-limited/misconfigured, the circuit breaker open, or a failed offer
+            write after an already-paid-for turn — ONE code deliberately, so provider internals do
+            not leak) · `RateLimiterUnavailable` and
+            `AiSpendGuardUnavailable` (Redis unreachable — both **fail closed**) ·
+            `AiGlobalTokenBudgetExceeded` (the platform-wide daily AI cap).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+  /ai/booking-agent/bookings:
+    post:
+      tags: [booking-agent]
+      summary: Confirm a booking offer the agent proposed (patient) — NO LLM in this path
+      description: >
+        Takes the patient's confirmation of an offer produced by `propose_booking` and creates a real
+        consultation through the SAME `ConsultationsService.book()` as `POST /consultations`. Every
+        Phase-1 booking rule therefore applies unchanged — doctor eligibility, working hours in the
+        doctor's timezone, the 60-day horizon, no past bookings, the duration/price snapshot, and the
+        `btree_gist` non-overlap constraint, which remains the SOLE overlap arbiter.
+
+
+        NOTE WHAT THE BODY CANNOT SAY: there is no `doctorId`, `typeId`, `startsAt` or `price` field.
+        The client can only point at a proposal the SERVER created and stored; the terms are read
+        back from that record. A compromised client, an injected instruction, or a hallucinating
+        model cannot cause a consultation on terms the patient was never shown, because there is no
+        field in which to put them.
+
+
+        The proposal must still be live (10-minute TTL), must belong to the caller, and must still be
+        the session's current offer — all three collapse to one 404. An offer is confirmable exactly
+        once: it is consumed only AFTER the booking commits, so a failed booking leaves it usable.
+
+
+        `Idempotency-Key` is REQUIRED (strict, CLAUDE.md §10): without it a double-tapped Confirm
+        books twice whenever the two requests do not collide on the exclusion constraint. This
+        endpoint spends no tokens and takes no reservation.
+      operationId: confirmBookingAgentBooking
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKeyRequired'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AgentConfirmRequest'
+      responses:
+        '201':
+          description: >
+            Booked — the same `ConsultationResponse` as `POST /consultations`. There is no
+            agent-flavoured consultation; the audit trail (`agent.booking_confirmed`), not a column,
+            is what distinguishes it afterwards. `meetingUrl` is withheld (a just-booked
+            consultation is never inside its session window).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConsultationResponse'
+        '400':
+          description: '`ValidationError` — malformed/missing `sessionId` or `proposalId`, or an unknown body field · `IdempotencyKeyRequired` — the header is mandatory here.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: >
+            `Forbidden` — patient-only · `DoctorNotEligible` / `EmailNotVerified` — booking's own
+            eligibility rules, applied unchanged.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '404':
+          description: >
+            `BookingAgentProposalNotFound` — the offer is unknown, expired, already confirmed, or is
+            not this session's live offer · `BookingAgentSessionNotFound` — unknown, expired, or
+            another user's session. Identical for missing and foreign, deliberately.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '409':
+          description: >
+            `BookingAgentProposalStale` — the offer's start time has passed · `SlotUnavailable` —
+            someone else took the slot in the meantime (the exclusion constraint, not an app-side
+            pre-check).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '422':
+          description: >
+            Booking's own rules, applied unchanged: `RuleViolation` (past / beyond horizon / outside
+            working hours), `PatientTimezoneRequired`, `ConsultationTypeNotFound`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '429':
+          description: '`TooManyRequests` — this endpoint''s OWN per-user window (its own key namespace, so a long conversation cannot exhaust the allowance for the request that actually books).'
+          headers:
+            Retry-After:
+              schema: { type: integer, minimum: 1 }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '503':
+          description: >
+            `BookingAgentDisabled` (kill switch) · `IdempotencyUnavailable` / `RateLimiterUnavailable`
+            (Redis unreachable — fail closed).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
   # ─────────────────────────────── internal ──────────────────────────────────
   /internal/doctors/{userId}/summary:
     get:
@@ -2422,6 +2638,97 @@ components:
               type: array
               description: The shortlist the model was given, in retrieval order with cosine scores. Always returned, so the answer is auditable.
               items: { $ref: '#/components/schemas/Icd10Code' }
+
+    # ── booking agent (Phase 2d) ──
+    AgentMessageRequest:
+      type: object
+      additionalProperties: false
+      required: [message]
+      description: >
+        Two fields, and NEITHER is an identity. There is deliberately no `userId`, `patientId` or
+        `asUser`: the acting patient comes from the verified JWT and nowhere else, so the body cannot
+        express "book for someone else" even before any guard runs.
+      properties:
+        message:
+          type: string
+          minLength: 1
+          maxLength: 500
+          description: >
+            The patient's message. Capped at the same 500 chars the sanitizer enforces, so an
+            oversize body is a clean 400 rather than silent truncation. Normalized (NFKC),
+            sentinel-stripped, control-char-stripped and whitespace-collapsed before it reaches the
+            model. Never persisted or logged.
+          example: I need to see a cardiologist sometime next week, ideally in the morning.
+        sessionId:
+          type: string
+          format: uuid
+          description: >
+            Omit to start a new conversation (the server mints one and returns it). Conversation
+            state — history, the grounding set and any live offer — lives SERVER-SIDE in Redis with a
+            30-minute TTL; the client never sends history, because a client that could rewrite prior
+            tool results could defeat the grounding checks entirely.
+    AgentProposal:
+      type: object
+      description: >
+        A SERVER-AUTHORED booking offer. Every field was produced by a real read of Care's own tables
+        — none of it is echoed from model arguments. This, not the `reply` beside it, is what the
+        patient confirms; a client should render it as structured fields.
+      properties:
+        proposalId: { type: string, format: uuid, description: Server-generated. Confirmable once, within 10 minutes. }
+        doctorId: { type: string, format: uuid }
+        doctorName: { type: string, description: 'From Identity via Case-2 hydration; falls back to a placeholder while Identity is unreachable (degrade, never fail).' }
+        typeId: { type: string, format: uuid }
+        typeName: { type: string }
+        startsAt: { type: string, format: date-time, description: UTC. Exactly one of the slot starts a tool returned in this session. }
+        endsAt: { type: string, format: date-time }
+        durationMinutes: { type: integer, description: From the consultation TYPE, never a global default. }
+        price: { type: integer, description: Minor units. }
+        currency: { type: string, description: ISO 4217. }
+        doctorTimezone: { type: string, description: 'IANA zone; the patient must be shown the time in it (e.g. Africa/Cairo).' }
+    AgentMessage:
+      type: object
+      properties:
+        sessionId:
+          type: string
+          format: uuid
+          description: Echo it back on the next turn to continue the conversation.
+        reply:
+          type: string
+          maxLength: 600
+          description: >
+            MODEL PROSE — display text only. Bounded, sanitized, and scanned for absolute ISO
+            instants no tool returned in this session; a miss substitutes a fixed safe fallback
+            sentence and logs a warning (non-fatal, unlike the ICD-10 code scan, because the
+            deliverable here is the server-authored `proposal`). Relative phrasing ("tomorrow
+            afternoon") is NOT matched by that scan.
+        proposal:
+          oneOf:
+            - $ref: '#/components/schemas/AgentProposal'
+            - type: 'null'
+          description: The turn's offer, or null. At most one; a new offer replaces any earlier one.
+        toolsUsed:
+          type: array
+          items: { type: string, enum: [search_doctors, find_available_slots, propose_booking] }
+          description: Tool NAMES in call order. Arguments are never exposed.
+        tokensSpent:
+          type: integer
+          description: The turn's real provider spend. Advisory — enforcement belongs to the spend guard.
+    AgentMessageResponse:
+      type: object
+      properties:
+        success: { type: boolean, enum: [true] }
+        data: { $ref: '#/components/schemas/AgentMessage' }
+    AgentConfirmRequest:
+      type: object
+      additionalProperties: false
+      required: [sessionId, proposalId]
+      description: >
+        The whole security argument of the module in one schema: the client CANNOT state the terms of
+        the booking. No doctorId, no typeId, no startsAt, no price — only a pointer to a proposal the
+        server created and stored, whose terms the server reads back from its own record.
+      properties:
+        sessionId: { type: string, format: uuid }
+        proposalId: { type: string, format: uuid }
 
     # ── internal ──
     InternalDoctorSummary:

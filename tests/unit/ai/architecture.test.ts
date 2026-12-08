@@ -30,6 +30,14 @@ const ALLOWED_LLM_IMPORTERS = new Set([
   // search service would be the last consumer — it was wrong within the day. The invariant that
   // actually matters is not "how many" but "all inside app/ai", which the check below enforces.)
   path.join(SRC, 'app/ai/icd10/service/icd10-ask.service.ts'),
+  // Phase 2d (booking agent): the tool-calling turn. Four files touch the seam — the orchestrator
+  // (which calls `createWithTools`) plus two type-only imports, the tool DEFINITIONS and the
+  // session's conversation-item type. All are inside `app/ai/agent`, so Care core still holds
+  // no reference to the provider: a patient booking manually is unaffected by an OpenAI outage.
+  path.join(SRC, 'app/ai/agent/service/booking-agent.service.ts'),
+  path.join(SRC, 'app/ai/agent/prompt/booking-agent.prompt.ts'),
+  path.join(SRC, 'app/ai/agent/types.ts'),
+  path.join(SRC, 'app/ai/agent/service/agent-sessions.ts'),
 ]);
 
 function tsFilesUnder(dir: string): string[] {
@@ -137,6 +145,33 @@ describe('architecture — nothing in Care core depends on the ai module (case 3
       .map((file) => path.relative(SRC, file));
 
     expect(offenders).toEqual([]);
+  });
+
+  // Phase 2d (booking agent): the edge is ONE-WAY. The agent calls booking; booking never calls the
+  // agent. A patient booking manually must be completely unaffected by an OpenAI outage, which is
+  // only true while no core path — consultations, schedules, doctors, discovery — holds a reference
+  // to the agent's DI tokens. `src/app/ai/routes.ts` mounts the sub-router and is inside `app/ai`.
+  it('should have NO module outside app/ai/agent referencing the BOOKING_AGENT_* tokens', () => {
+    const offenders = APP_AND_LIB.filter(
+      (file) => !file.startsWith(path.join(SRC, 'app', 'ai', 'agent')),
+    )
+      .filter((file) => /\bBOOKING_AGENT_(?:SERVICE|CONTROLLER|TOOLS)\b/.test(readFileSync(file, 'utf8')))
+      .map((file) => path.relative(SRC, file));
+
+    // Only the central DI container may register them.
+    expect(offenders).toEqual([]);
+  });
+
+  it('should keep the booking agent out of every core booking path (the edge is one-way)', () => {
+    for (const module of ['consultations', 'schedules', 'doctors', 'doctors-discovery', 'patients']) {
+      for (const file of tsFilesUnder(path.join(SRC, 'app', module))) {
+        // IMPORT SPECIFIERS only — a doc-reference comment ("docs/booking-agent/spec.md §7") is a
+        // pointer, not a dependency edge.
+        expect(readFileSync(file, 'utf8')).not.toMatch(
+          /(?:from|require\()\s*['"][^'"]*(?:app\/ai|\.\.\/ai\/|booking-agent|llm-client)[^'"]*['"]/,
+        );
+      }
+    }
   });
 
   it('should keep /api/health free of any AI or provider probe (AI availability is not readiness)', () => {

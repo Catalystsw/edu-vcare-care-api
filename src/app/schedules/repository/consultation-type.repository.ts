@@ -49,6 +49,36 @@ export async function findByDoctorId(
   return rows.map(toEntity);
 }
 
+// BATCHED variant of `findByDoctorId` for MANY doctors in ONE query — grouped by doctor_id.
+// Exists purely to kill an N+1: the booking agent's `search_doctors` tool renders five doctors WITH
+// their offerings on every turn, and one query per doctor would be five round trips on a hot,
+// LLM-driven path (docs/booking-agent/spec.md §7). Same index as the single-doctor read —
+// idx_consultation_types_doctor_id, partial WHERE deleted_at IS NULL — because `whereIn` on the
+// leading column is still an index scan. An empty input short-circuits without touching the DB.
+export async function findByDoctorIds(
+  doctorIds: readonly number[],
+  conn: Knex = db,
+): Promise<Map<number, ConsultationType[]>> {
+  const grouped = new Map<number, ConsultationType[]>();
+  if (doctorIds.length === 0) return grouped;
+
+  const rows = (await conn('consultation_types')
+    .select(CONSULTATION_TYPE_COLUMNS)
+    .whereIn('doctor_id', [...new Set(doctorIds)])
+    .whereNull('deleted_at')
+    .orderBy('doctor_id', 'asc')
+    .orderBy('created_at', 'asc')
+    .orderBy('id', 'asc')) as ConsultationTypeRow[];
+
+  for (const row of rows) {
+    const type = toEntity(row);
+    const bucket = grouped.get(type.doctorId);
+    if (bucket) bucket.push(type);
+    else grouped.set(type.doctorId, [type]);
+  }
+  return grouped;
+}
+
 // Ownership-scoped read by public_id — active rows only. Cross-owner access returns null so the
 // service can 404 (spec §4 rule 8).
 export async function findByDoctorAndPublicId(

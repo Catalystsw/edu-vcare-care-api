@@ -3,7 +3,7 @@ title: Care Service — Service Card
 owner: care-team
 service: care-service
 status: stable
-last_verified: 2026-07-31
+last_verified: 2026-08-02
 tags: [service-card, catalog]
 related: [index, runbook, system-design]
 sync_to_hub: catalog/care-service.card.md
@@ -33,16 +33,24 @@ help content. Computes availability per
 request (**slots are never stored**) and guarantees a doctor can never be double-booked. Holds only
 `user_id` **references** to Identity — never a password, never a token, never an Identity DB read.
 
-As of **Phase 2a** it also hosts one **LLM** surface: free-text complaint parsing into an advisory
-routing hint. It is **kill-switched** (`AI_ENABLED`, default off), token-budgeted, circuit-broken,
-and **no other Care path depends on it** — see
-[adr/0010-llm-integration-inside-care.md](./adr/0010-llm-integration-inside-care.md).
+As of **Phase 2a** it also hosts **LLM** surfaces — four of them by Phase 2d: complaint parsing into
+an advisory routing hint, ICD-10 semantic search, the ICD-10 RAG ask layer, and the **booking agent**
+(OpenAI tool calling). Each has its **own kill switch** (`AI_ENABLED`, `ICD10_SEARCH_ENABLED`,
+`ICD10_ASK_ENABLED`, `BOOKING_AGENT_ENABLED` — all default off), is token-budgeted and
+circuit-broken, and **no other Care path depends on any of them** — see
+[adr/0010-llm-integration-inside-care.md](./adr/0010-llm-integration-inside-care.md),
+[0013](./adr/0013-vector-store-inside-care.md) and
+[0015](./adr/0015-booking-agent-tool-calling.md). The booking agent's model **never writes**: its
+three tools are read-only and a booking is created only by a separate human-confirmation endpoint,
+through the same `ConsultationsService.book()` as the manual path.
 
 **Status:** Phase-1 complete — all 11 domain modules built, review-clean, unit-tested (integration +
 manual-QA pending live infra): specialties, doctors (onboarding/self-service), doctors-discovery,
 admin, schedules, patients, consultations, records, help, audit, internal (+ `lib/identity-client`).
 **Phase-2a complete** — the `ai` module (LLM complaint parsing) is built, unit- and
-integration-tested, and manual-QA'd against the real provider.
+integration-tested, and manual-QA'd against the real provider. **Phase-2b/2c complete** — ICD-10
+search + RAG. **Phase-2d complete** — the `booking-agent` module (tool calling) is built, unit-tested
+(97), integration-tested (28), and verified end-to-end against the real provider.
 
 ## Data owned
 Profiles & credentials: `doctor_profiles`, `verification_documents`, `patient_profiles`.
@@ -56,6 +64,11 @@ plus one `halfvec(1536)` embedding each. Never clinical, never patient data; wri
 AI (Phase 2a): `ai_inferences` — a spend-and-outcome record, **hard-deleted after 30 days**, holding
 **no raw complaint text** (only `input_sha256` + `input_chars`; ADR 0011). See
 [architecture/data-model.md](./architecture/data-model.md).
+
+Booking agent (Phase 2d): **no table and no migration.** Conversation state and booking offers live
+only in Redis (`agent:sess:*`, 30 min; `agent:prop:*`, 10 min), and the durable record is two
+append-only `audit_logs` actions (`agent.booking_proposed`, `agent.booking_confirmed`). A consultation
+booked through the agent is an ordinary `consultations` row — there is no agent-flavoured variant.
 
 ## Endpoints (live)
 Full contract in [`contracts/openapi.yaml`](../contracts/openapi.yaml) (the source of truth). All under
@@ -75,6 +88,7 @@ Full contract in [`contracts/openapi.yaml`](../contracts/openapi.yaml) (the sour
 | **Audit** | `GET /audit-logs` (admin) |
 | **AI (Phase-2a)** | `POST /ai/complaint-parses` · `GET /ai/inferences` (patient-only; advisory, never clinical) |
 | **ICD-10 (Phase-2b/2c)** | `GET /ai/icd10/search` (retrieval, no LLM) · `POST /ai/icd10/ask` (RAG — grounded LLM answer over the retrieved shortlist). Doctor/admin; advisory, never clinical |
+| **Booking agent (Phase-2d)** | `POST /ai/booking-agent/messages` (one tool-calling turn; read-only tools, returns a server-authored offer) · `POST /ai/booking-agent/bookings` (human confirmation → a real consultation; **no LLM in this path**, strict `Idempotency-Key`). Patient-only |
 | **Internal (S2S)** | `GET /internal/doctors/{userId}/summary` (service-token only) |
 | **Health** | `GET /api/health` (DB + Redis) |
 
@@ -91,6 +105,7 @@ propagate `correlationId`. JWTs are validated locally against Identity's shared 
 The OpenAI call is **not** a service-token call and carries no user identity — only `sha256(userId)`
 as an abuse signal; the SDK is confined to `src/lib/llm-client/`.
 | API (write) | **OpenAI Embeddings API** — `POST {OPENAI_BASE_URL}/embeddings` (Phase-2b) | one query embedding per uncached ICD-10 search, and the one-time catalog ingest | **degrade visibly** — `503 Icd10SearchDisabled`/`Icd10SearchUnavailable`; separate kill switch (`ICD10_SEARCH_ENABLED`), separate token budget (fail-closed), own circuit breaker, 24h query cache. Exact-code lookups keep working while it is down. **No core path depends on it** and `/api/health` never probes it |
+| API (write) | **OpenAI Responses API with tools** — `POST {OPENAI_BASE_URL}/responses` (Phase-2d) | the booking agent's tool-calling turns (up to `BOOKING_AGENT_MAX_MODEL_CALLS` provider calls per HTTP request) | **degrade visibly** — `503 BookingAgentDisabled`/`BookingAgentUnavailable`; own kill switch (`BOOKING_AGENT_ENABLED`), shared AI token budget + RPM (reserved as a worst-case TURN), shared breaker with complaint parsing, per-call 20s timeout under a 45s whole-turn deadline, loop capped on model calls AND tool calls, `store:false`. **Manual booking is completely unaffected** while it is down, and `/api/health` never probes it |
 
 ## Emits
 | Event | When |

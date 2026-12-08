@@ -4,9 +4,9 @@ owner: care-team
 service: care-service
 status: stable
 diataxis: reference
-last_verified: 2026-07-31
-tags: [architecture, api, http, reference, ai]
-related: [system-design, security-and-privacy, scheduling-and-slots, adr-0010]
+last_verified: 2026-08-02
+tags: [architecture, api, http, reference, ai, icd10, booking-agent]
+related: [system-design, security-and-privacy, scheduling-and-slots, adr-0010, adr-0013, adr-0015]
 ---
 
 # API Reference (reference)
@@ -152,6 +152,40 @@ Redis paths **fail closed** — an endpoint that spends money must not become un
 `advisory` in the response is a **server-authored constant**, never model prose; `suggestedSpecialty`
 is a catalog object the specialties service returned, so a fabricated slug is structurally impossible.
 The complaint text is never stored or logged ([ADR 0011](../adr/0011-no-raw-complaint-text-at-rest.md)).
+
+## ICD-10 (Phase 2b/2c) — `icd10`
+Advisory coding suggestions, never clinical. **`doctor` + `admin` only** (patients are excluded — a
+diagnosis-code picker invites self-diagnosis); kill-switched by `ICD10_SEARCH_ENABLED` /
+`ICD10_ASK_ENABLED` — see [ADR 0013](../adr/0013-vector-store-inside-care.md) and
+[icd10/spec.md](../icd10/spec.md).
+
+| Method & path | Purpose | Auth |
+|---|---|---|
+| `GET /ai/icd10/search` | ranked ICD-10-CM suggestions; `mode` is `exact_code` (indexed lookup, zero tokens) or `semantic` (embedding + cosine kNN) | doctor, admin |
+| `POST /ai/icd10/ask` | RAG over the retrieved shortlist — the model reranks and explains, grounded server-side (an invented code is a `502`) | doctor, admin |
+
+## Booking agent (Phase 2d) — `booking-agent`
+Conversational discovery→booking via **OpenAI tool calling**. Both endpoints are **`patient`-only**
+and the surface is kill-switched by `BOOKING_AGENT_ENABLED` (default off) — see
+[ADR 0015](../adr/0015-booking-agent-tool-calling.md) and
+[booking-agent/spec.md](../booking-agent/spec.md).
+
+| Method & path | Purpose | Auth |
+|---|---|---|
+| `POST /ai/booking-agent/messages` | one bounded tool-calling turn; returns model prose **plus** at most one server-authored offer. Read-only tools — **nothing is booked here** | patient; **no** `Idempotency-Key` (no domain row is written) |
+| `POST /ai/booking-agent/bookings` | the human confirmation → a real consultation via the existing `ConsultationsService.book()`. **No LLM in this path** | patient; **`Idempotency-Key` required (strict)**; **audited** (`agent.booking_confirmed`) |
+
+The confirmation body is `{sessionId, proposalId}` and **nothing else** — the client cannot state the
+booking's terms, so a compromised client or an injected instruction cannot produce a consultation on
+terms the patient was never shown. Every doctor id, type id and slot instant the model uses is
+checked against what the session actually retrieved.
+
+Beyond the usual `400/401/403`: `404 BookingAgentSessionNotFound` / `BookingAgentProposalNotFound`
+(unknown, expired **and** foreign are deliberately identical) · `409 BookingAgentProposalStale` or
+booking's own `SlotUnavailable` · `422 BookingAgentRefused` · `502 BookingAgentOutputInvalid` /
+`BookingAgentLoopExhausted` · `503 BookingAgentDisabled` / `BookingAgentUnavailable`, plus the shared
+AI budget and rate-limiter codes (`AiDailyTokenBudgetExceeded`, `AiGlobalTokenBudgetExceeded`,
+`AiSpendGuardUnavailable`, `RateLimiterUnavailable`).
 
 ## Internal — `internal`
 | Method & path | Purpose | Auth |
