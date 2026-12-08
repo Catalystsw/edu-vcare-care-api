@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "description": "Care Service \u2014 medical marketplace microservice of the Virtual Care Platform",
-  "license": "UNLICENSED",
+  "license": "PolyForm-Noncommercial-1.0.0",
   "scripts": {
     "build": "tsc",
     "dev": "tsx watch src/server",
