@@ -2,7 +2,7 @@
   "name": "vcare-care-api",
   "version": "0.1.0",
   "private": true,
-  "description": "Care Service — medical marketplace microservice of the Virtual Care Platform",
+  "description": "Care Service \u2014 medical marketplace microservice of the Virtual Care Platform",
   "license": "UNLICENSED",
   "scripts": {
     "build": "tsc",
